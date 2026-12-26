@@ -146,23 +146,51 @@ export function parsedCurlToHttpPayload(parsed: ParsedCurl): HttpHandoffPayload 
   };
 }
 
+function unescapeChromeCmd(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+
+    // CMD line continuation: ^\r\n or ^\n (and literal newline encoded as ^\n\n)
+    if (ch === '^' && (input[i + 1] === '\n' || (input[i + 1] === '\r' && input[i + 2] === '\n'))) {
+      i += input[i + 1] === '\r' ? 2 : 1;
+      if (input[i + 1] === '\n' || (input[i + 1] === '\r' && input[i + 2] === '\n')) {
+        out += '\n';
+        i += input[i + 1] === '\r' ? 2 : 1;
+      }
+      continue;
+    }
+
+    // Chrome Copy as cURL (cmd) encodes literal % as ^%^
+    if (ch === '^' && input[i + 1] === '%' && input[i + 2] === '^') {
+      out += '%';
+      i += 2;
+      continue;
+    }
+
+    // Standard CMD caret escape: ^X -> X (handles ^", ^\, ^(, ^), ^&, ^|, ^<, ^>, ^^, ^!, ^%, etc.)
+    if (ch === '^' && i + 1 < input.length) {
+      out += input[i + 1];
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+  }
+  return out;
+}
+
 function tokenizeCurlCommand(raw: string): string[] {
   let input = raw.trim();
-  const isCmdStyle = /\^\s*\r?\n/.test(input) || /\^"/.test(input);
+  const isChromeCmdStyle = /\^"/.test(input);
+  const isPlainCmdContinuation = !isChromeCmdStyle && /\^\s*\r?\n/.test(input);
 
-  if (isCmdStyle) {
-    input = input
-      .replace(/\^\r?\n\s*/g, ' ')
-      .replace(/\^"/g, '"')
-      .replace(/\^%/g, '%')
-      .replace(/\^&/g, '&')
-      .replace(/\^\|/g, '|')
-      .replace(/\^</g, '<')
-      .replace(/\^>/g, '>')
-      .replace(/\^\^/g, '^')
-      .replace(/\\"/g, '"');
+  if (isChromeCmdStyle) {
+    input = unescapeChromeCmd(input);
+  } else if (isPlainCmdContinuation) {
+    input = input.replace(/\^\r?\n[ \t]*/g, ' ');
   } else {
-    input = input.replace(/\\\r?\n\s*/g, ' ');
+    input = input.replace(/\\\r?\n[ \t]*/g, ' ');
   }
 
   const tokens: string[] = [];
@@ -623,16 +651,16 @@ export function generatePythonCode(
   bodyLines.push('');
 
   if (target === 'curl_cffi' && isAsync) {
-    bodyLines.push('async with AsyncSession(impersonate="chrome") as session:');
+    bodyLines.push('session = AsyncSession(impersonate="chrome")');
     const callPrefix = isStandardMethod
       ? `await session.${methodLower}(`
       : `await session.request(${JSON.stringify(parsed.method)}, `;
-    bodyLines.push(`    response = ${callPrefix}`);
+    bodyLines.push(`response = ${callPrefix}`);
     for (const arg of callArgs) {
-      bodyLines.push(`        ${arg},`);
+      bodyLines.push(`    ${arg},`);
     }
-    bodyLines.push('    )');
-    bodyLines.push('    return response');
+    bodyLines.push(')');
+    bodyLines.push('return response');
   } else if (target === 'requests' && isAsync) {
     const fnRef = isStandardMethod
       ? useSession
@@ -642,49 +670,31 @@ export function generatePythonCode(
         ? 'session.request'
         : 'requests.request';
     if (useSession) {
-      bodyLines.push('with requests.Session() as session:');
-      const innerArgs = isStandardMethod ? callArgs : [JSON.stringify(parsed.method), ...callArgs];
-      bodyLines.push(`    response = await asyncio.to_thread(`);
-      bodyLines.push(`        ${fnRef},`);
-      for (const arg of innerArgs) {
-        bodyLines.push(`        ${arg},`);
-      }
-      bodyLines.push('    )');
-      bodyLines.push('    return response');
-    } else {
-      const innerArgs = isStandardMethod ? callArgs : [JSON.stringify(parsed.method), ...callArgs];
-      bodyLines.push('response = await asyncio.to_thread(');
-      bodyLines.push(`    ${fnRef},`);
-      for (const arg of innerArgs) {
-        bodyLines.push(`    ${arg},`);
-      }
-      bodyLines.push(')');
-      bodyLines.push('return response');
+      bodyLines.push('session = requests.Session()');
     }
+    const innerArgs = isStandardMethod ? callArgs : [JSON.stringify(parsed.method), ...callArgs];
+    bodyLines.push('response = await asyncio.to_thread(');
+    bodyLines.push(`    ${fnRef},`);
+    for (const arg of innerArgs) {
+      bodyLines.push(`    ${arg},`);
+    }
+    bodyLines.push(')');
+    bodyLines.push('return response');
   } else {
     // Sync (requests or curl_cffi)
     if (useSession) {
-      bodyLines.push('with requests.Session() as session:');
-      const callPrefix = isStandardMethod
-        ? `session.${methodLower}(`
-        : `session.request(${JSON.stringify(parsed.method)}, `;
-      bodyLines.push(`    response = ${callPrefix}`);
-      for (const arg of callArgs) {
-        bodyLines.push(`        ${arg},`);
-      }
-      bodyLines.push('    )');
-      bodyLines.push('    return response');
-    } else {
-      const callPrefix = isStandardMethod
-        ? `requests.${methodLower}(`
-        : `requests.request(${JSON.stringify(parsed.method)}, `;
-      bodyLines.push(`response = ${callPrefix}`);
-      for (const arg of callArgs) {
-        bodyLines.push(`    ${arg},`);
-      }
-      bodyLines.push(')');
-      bodyLines.push('return response');
+      bodyLines.push('session = requests.Session()');
     }
+    const caller = useSession ? 'session' : 'requests';
+    const callPrefix = isStandardMethod
+      ? `${caller}.${methodLower}(`
+      : `${caller}.request(${JSON.stringify(parsed.method)}, `;
+    bodyLines.push(`response = ${callPrefix}`);
+    for (const arg of callArgs) {
+      bodyLines.push(`    ${arg},`);
+    }
+    bodyLines.push(')');
+    bodyLines.push('return response');
   }
 
   lines.push(indentBlock(bodyLines.join('\n'), 4));
