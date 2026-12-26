@@ -59,7 +59,7 @@ export function injectBaseTag(html: string, baseUrl: string): string {
 }
 
 export function HtmlPreviewTool({ onNotify }: ToolComponentProps) {
-  const [html, setHtml] = useLocalStorageState<string>('huangbox:html:input', DEFAULT_HTML);
+  const [html, setHtml] = useLocalStorageState<string>('huangbox:html:input', '');
   const [baseUrl, setBaseUrl] = useLocalStorageState<string>('huangbox:html:baseUrl', '');
   const [allowScripts, setAllowScripts] = useLocalStorageState<boolean>('huangbox:html:allowScripts', false);
   const [viewport, setViewport] = useLocalStorageState<ViewportSize>('huangbox:html:viewport', 'desktop');

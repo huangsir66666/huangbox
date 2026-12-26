@@ -121,11 +121,9 @@ export function HttpClientTool({
   serverOnline,
 }: ToolComponentProps) {
   const [method, setMethod] = useLocalStorageState<string>('huangbox:http:method', 'GET');
-  const [url, setUrl] = useLocalStorageState<string>('huangbox:http:url', 'https://httpbin.org/get');
+  const [url, setUrl] = useLocalStorageState<string>('huangbox:http:url', '');
   const [params, setParams] = useLocalStorageState<KvRow[]>('huangbox:http:params', () => [makeRow('', '')]);
-  const [headers, setHeaders] = useLocalStorageState<KvRow[]>('huangbox:http:headers', () => [
-    makeRow('Accept', 'application/json'),
-  ]);
+  const [headers, setHeaders] = useLocalStorageState<KvRow[]>('huangbox:http:headers', () => [makeRow('', '')]);
   const [bodyType, setBodyType] = useLocalStorageState<BodyType>('huangbox:http:bodyType', 'none');
   const [bodyText, setBodyText] = useLocalStorageState<string>('huangbox:http:bodyText', '');
   const [formFields, setFormFields] = useLocalStorageState<KvRow[]>('huangbox:http:formFields', () => [
@@ -342,6 +340,19 @@ export function HttpClientTool({
     }
   };
 
+  const handleClear = () => {
+    setMethod('GET');
+    setUrl('');
+    setParams([makeRow('', '')]);
+    setHeaders([makeRow('', '')]);
+    setBodyType('none');
+    setBodyText('');
+    setFormFields([makeRow('', '')]);
+    setResponse(null);
+    setReqTab('params');
+    onNotify('已清空', 'info');
+  };
+
   const handleOpenHtmlNewTab = () => {
     if (!renderedHtmlDoc) return;
     const blob = new Blob([renderedHtmlDoc], { type: 'text/html;charset=utf-8' });
@@ -377,47 +388,58 @@ export function HttpClientTool({
           <h1 className="text-base font-bold text-slate-900 dark:text-white">HTTP 请求</h1>
         </div>
 
-        {history.length > 0 && (
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setShowHistory((s) => !s)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:border-indigo-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
-            >
-              <Clock className="h-3.5 w-3.5" />
-              历史 ({history.length})
-            </button>
-            {showHistory && (
-              <div className="absolute right-0 z-30 mt-1.5 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
-                <div className="max-h-64 overflow-y-auto p-1.5">
-                  {history.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        applyPayload(item.snapshot, item.response);
-                        setShowHistory(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <span className={`w-11 shrink-0 font-mono font-bold ${methodBadgeColor(item.method)}`}>
-                        {item.method}
-                      </span>
-                      <span className="font-mono min-w-0 flex-1 truncate text-slate-700 dark:text-slate-200">
-                        {item.url}
-                      </span>
-                      {item.status && (
-                        <span className="shrink-0 font-mono text-[11px] text-slate-400">
-                          {item.status}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleClear}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-500 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/10 dark:hover:text-rose-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            清空
+          </button>
+
+          {history.length > 0 && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowHistory((s) => !s)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:border-indigo-300 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                历史 ({history.length})
+              </button>
+              {showHistory && (
+                <div className="absolute right-0 z-30 mt-1.5 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-700 dark:bg-slate-900">
+                  <div className="max-h-64 overflow-y-auto p-1.5">
+                    {history.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          applyPayload(item.snapshot, item.response);
+                          setShowHistory(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <span className={`w-11 shrink-0 font-mono font-bold ${methodBadgeColor(item.method)}`}>
+                          {item.method}
                         </span>
-                      )}
-                    </button>
-                  ))}
+                        <span className="font-mono min-w-0 flex-1 truncate text-slate-700 dark:text-slate-200">
+                          {item.url}
+                        </span>
+                        {item.status && (
+                          <span className="shrink-0 font-mono text-[11px] text-slate-400">
+                            {item.status}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-              </div>
-            )}
-          </div>
-        )}
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Request URL Bar */}

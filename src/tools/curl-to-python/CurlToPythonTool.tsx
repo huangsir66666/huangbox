@@ -31,7 +31,7 @@ export function CurlToPythonTool({
   onNavigateTool,
   onNotify,
 }: ToolComponentProps) {
-  const [curlInput, setCurlInput] = useLocalStorageState<string>('huangbox:curl:input', CURL_SAMPLES[0].command);
+  const [curlInput, setCurlInput] = useLocalStorageState<string>('huangbox:curl:input', '');
   const [target, setTarget] = useLocalStorageState<PythonTarget>('huangbox:curl:target', 'curl_cffi');
   const [isAsync, setIsAsync] = useLocalStorageState<boolean>('huangbox:curl:isAsync', false);
   const [useSession, setUseSession] = useLocalStorageState<boolean>('huangbox:curl:useSession', true);

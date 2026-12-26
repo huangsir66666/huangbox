@@ -1,7 +1,8 @@
-import { Braces, FileCode, Terminal, Send, Workflow, GitBranch, QrCode } from 'lucide-react';
+import { Braces, FileCode, Wand2, Terminal, Send, Workflow, GitBranch, QrCode } from 'lucide-react';
 import type { ToolDefinition } from '../types/tool';
 import { JsonFormatterTool } from './json-formatter/JsonFormatterTool';
 import { HtmlPreviewTool } from './html-preview/HtmlPreviewTool';
+import { JsDeobfuscatorTool } from './js-deobfuscator/JsDeobfuscatorTool';
 import { CurlToPythonTool } from './curl-to-python/CurlToPythonTool';
 import { HttpClientTool } from './http-client/HttpClientTool';
 import { HarFlowTool } from './har-flow/HarFlowTool';
@@ -32,6 +33,18 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accentTo: 'to-rose-500',
     keywords: ['html', 'preview', 'render', '渲染', '网页', '预览'],
     component: HtmlPreviewTool,
+  },
+  {
+    id: 'js-deobfuscator',
+    name: 'JS 解混淆',
+    shortName: 'JS 解混淆',
+    description: '纯前端 AST 通用解混淆，支持 OB/SoJSON 字符串还原、控制流与代理内联',
+    category: 'text',
+    icon: Wand2,
+    accentFrom: 'from-fuchsia-500',
+    accentTo: 'to-indigo-600',
+    keywords: ['js', 'javascript', 'deobfuscate', 'ast', '解混淆', '反混淆', 'ob', 'sojson', '逆向'],
+    component: JsDeobfuscatorTool,
   },
   {
     id: 'curl-to-python',

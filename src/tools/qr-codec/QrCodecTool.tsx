@@ -41,7 +41,7 @@ export function QrCodecTool({
 
   // Encode state
   const [preset, setPreset] = useLocalStorageState<ContentPreset>('huangbox:qr:preset', 'text');
-  const [text, setText] = useLocalStorageState<string>('huangbox:qr:text', 'https://github.com/huangsir66666/huangbox');
+  const [text, setText] = useLocalStorageState<string>('huangbox:qr:text', '');
   const [wifiSsid, setWifiSsid] = useLocalStorageState<string>('huangbox:qr:wifiSsid', '');
   const [wifiPass, setWifiPass] = useLocalStorageState<string>('huangbox:qr:wifiPass', '');
   const [wifiEnc, setWifiEnc] = useLocalStorageState<'WPA' | 'WEP' | 'nopass'>('huangbox:qr:wifiEnc', 'WPA');
@@ -603,31 +603,43 @@ export function QrCodecTool({
 
           {/* Right Preview */}
           <div className="flex flex-col items-center justify-center gap-5 rounded-2xl border border-slate-200/90 bg-white p-6 shadow-xs lg:col-span-5 dark:border-slate-800 dark:bg-slate-900/90">
-            <div className="rounded-2xl border border-slate-200/80 bg-slate-50 p-4 shadow-inner dark:border-slate-700 dark:bg-slate-950/60">
-              <canvas ref={canvasRef} className="max-w-full rounded-xl" />
+            <div className="relative flex min-h-[240px] min-w-[240px] items-center justify-center rounded-2xl border border-slate-200/80 bg-slate-50 p-4 shadow-inner dark:border-slate-700 dark:bg-slate-950/60">
+              <canvas
+                ref={canvasRef}
+                className={`max-w-full rounded-xl ${effectivePayload.trim() ? '' : 'hidden'}`}
+              />
+              {!effectivePayload.trim() && (
+                <div className="flex flex-col items-center gap-2 text-slate-400">
+                  <QrCode className="h-10 w-10 opacity-30" />
+                  <span className="text-xs">输入内容后自动生成二维码</span>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap justify-center gap-2">
               <button
                 type="button"
+                disabled={!effectivePayload.trim()}
                 onClick={handleDownloadPng}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-40"
               >
                 <Download className="h-3.5 w-3.5" />
                 下载 PNG
               </button>
               <button
                 type="button"
+                disabled={!effectivePayload.trim()}
                 onClick={handleDownloadSvg}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:text-indigo-600 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 <Download className="h-3.5 w-3.5" />
                 下载 SVG
               </button>
               <button
                 type="button"
+                disabled={!effectivePayload.trim()}
                 onClick={handleCopyCanvasImage}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:text-indigo-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:text-indigo-600 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
               >
                 <Copy className="h-3.5 w-3.5" />
                 复制图片
