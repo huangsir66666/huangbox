@@ -1,21 +1,18 @@
-import { jsonrepair } from 'jsonrepair';
-
-export interface JsonErrorLocation {
+export interface JsonDiagnostic {
+  start: number;
+  end: number;
+  line: number;
+  column: number;
+  token: string;
   message: string;
-  position?: number;
-  line?: number;
-  column?: number;
 }
 
 export interface JsonParseOutcome {
   ok: boolean;
   value?: unknown;
   strictValid: boolean;
-  repaired: boolean;
-  repairedJson?: string;
-  repairsApplied: string[];
-  strictError?: JsonErrorLocation;
-  fatalError?: string;
+  relaxedApplied: boolean;
+  errors: JsonDiagnostic[];
 }
 
 export interface JsonStats {
@@ -26,352 +23,785 @@ export interface JsonStats {
   rootType: string;
 }
 
-function getLineColFromIndex(text: string, index: number): { line: number; column: number } {
-  const safeIdx = Math.max(0, Math.min(index, text.length));
-  const slice = text.slice(0, safeIdx);
-  const lines = slice.split('\n');
+type TokenKind =
+  | 'lbrace'
+  | 'rbrace'
+  | 'lbracket'
+  | 'rbracket'
+  | 'colon'
+  | 'comma'
+  | 'string'
+  | 'number'
+  | 'ident'
+  | 'invalid'
+  | 'eof';
+
+interface Token {
+  kind: TokenKind;
+  raw: string;
+  value?: string | number;
+  start: number;
+  end: number;
+  line: number;
+  column: number;
+  error?: string;
+}
+
+function buildLineStarts(text: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n') starts.push(i + 1);
+  }
+  return starts;
+}
+
+function offsetToLineCol(lineStarts: number[], offset: number): { line: number; column: number } {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  const lineIdx = Math.max(0, hi);
   return {
-    line: lines.length,
-    column: lines[lines.length - 1].length + 1,
+    line: lineIdx + 1,
+    column: offset - lineStarts[lineIdx] + 1,
   };
 }
 
-function extractStrictError(raw: string, err: unknown): JsonErrorLocation {
-  const message = err instanceof Error ? err.message : String(err);
-  const posMatch = message.match(/position\s+(\d+)/i);
-  if (posMatch) {
-    const position = Number(posMatch[1]);
-    const { line, column } = getLineColFromIndex(raw, position);
-    return { message, position, line, column };
-  }
-  const lineColMatch = message.match(/line\s+(\d+)\s+column\s+(\d+)/i);
-  if (lineColMatch) {
-    return {
-      message,
-      line: Number(lineColMatch[1]),
-      column: Number(lineColMatch[2]),
-    };
-  }
-  return { message };
+function isIdentStart(ch: string): boolean {
+  return /[A-Za-z_$]/.test(ch);
 }
 
-function stripMarkdownFences(text: string): { text: string; changed: boolean } {
-  const trimmed = text.trim();
-  const match = trimmed.match(/^```(?:json|json5|jsonc|javascript|js|python|py)?\s*\r?\n([\s\S]*?)\r?\n?```$/i);
-  if (match) {
-    return { text: match[1].trim(), changed: true };
-  }
-  return { text, changed: false };
+function isIdentPart(ch: string): boolean {
+  return /[A-Za-z0-9_$-]/.test(ch);
 }
 
-function stripPythonHashComments(text: string): { text: string; changed: boolean } {
-  // Remove `# comment` lines/suffixes outside quotes
-  let out = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  let changed = false;
+function isDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
 
-  for (let i = 0; i < text.length; i++) {
+function decodeEscape(text: string, i: number): { char: string; nextIndex: number } {
+  const esc = text[i];
+  switch (esc) {
+    case '"':
+    case "'":
+    case '\\':
+    case '/':
+      return { char: esc, nextIndex: i + 1 };
+    case 'b':
+      return { char: '\b', nextIndex: i + 1 };
+    case 'f':
+      return { char: '\f', nextIndex: i + 1 };
+    case 'n':
+      return { char: '\n', nextIndex: i + 1 };
+    case 'r':
+      return { char: '\r', nextIndex: i + 1 };
+    case 't':
+      return { char: '\t', nextIndex: i + 1 };
+    case 'u': {
+      const hex = text.slice(i + 1, i + 5);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        return { char: String.fromCharCode(parseInt(hex, 16)), nextIndex: i + 5 };
+      }
+      return { char: 'u', nextIndex: i + 1 };
+    }
+    default:
+      return { char: esc ?? '', nextIndex: i + 1 };
+  }
+}
+
+function tokenizeRelaxedJson(text: string, lineStarts: number[]): {
+  tokens: Token[];
+  lexErrors: JsonDiagnostic[];
+  usedRelaxed: boolean;
+} {
+  const tokens: Token[] = [];
+  const lexErrors: JsonDiagnostic[] = [];
+  let usedRelaxed = false;
+  let i = 0;
+  const len = text.length;
+
+  const pushLoc = (offset: number) => offsetToLineCol(lineStarts, offset);
+
+  while (i < len) {
     const ch = text[i];
-    if (escaped) {
-      out += ch;
-      escaped = false;
+
+    // Whitespace
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
       continue;
     }
-    if (ch === '\\' && (inSingle || inDouble)) {
-      out += ch;
-      escaped = true;
+
+    // Single-line // comment
+    if (ch === '/' && text[i + 1] === '/') {
+      usedRelaxed = true;
+      i += 2;
+      while (i < len && text[i] !== '\n') i++;
       continue;
     }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      out += ch;
+
+    // Python # comment
+    if (ch === '#') {
+      usedRelaxed = true;
+      i++;
+      while (i < len && text[i] !== '\n') i++;
       continue;
     }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      out += ch;
-      continue;
-    }
-    if (ch === '#' && !inSingle && !inDouble) {
-      changed = true;
-      while (i < text.length && text[i] !== '\n') {
+
+    // Block /* ... */ comment
+    if (ch === '/' && text[i + 1] === '*') {
+      usedRelaxed = true;
+      const start = i;
+      const loc = pushLoc(start);
+      i += 2;
+      let closed = false;
+      while (i < len) {
+        if (text[i] === '*' && text[i + 1] === '/') {
+          i += 2;
+          closed = true;
+          break;
+        }
         i++;
       }
-      if (i < text.length && text[i] === '\n') {
-        out += '\n';
+      if (!closed) {
+        lexErrors.push({
+          start,
+          end: Math.min(len, start + 2),
+          line: loc.line,
+          column: loc.column,
+          token: '/*',
+          message: '块注释 /* 未闭合',
+        });
       }
       continue;
     }
-    out += ch;
+
+    const start = i;
+    const loc = pushLoc(start);
+
+    // Punctuation
+    if (ch === '{') {
+      tokens.push({ kind: 'lbrace', raw: '{', start, end: ++i, ...loc });
+      continue;
+    }
+    if (ch === '}') {
+      tokens.push({ kind: 'rbrace', raw: '}', start, end: ++i, ...loc });
+      continue;
+    }
+    if (ch === '[') {
+      tokens.push({ kind: 'lbracket', raw: '[', start, end: ++i, ...loc });
+      continue;
+    }
+    if (ch === ']') {
+      tokens.push({ kind: 'rbracket', raw: ']', start, end: ++i, ...loc });
+      continue;
+    }
+    if (ch === ':') {
+      tokens.push({ kind: 'colon', raw: ':', start, end: ++i, ...loc });
+      continue;
+    }
+    if (ch === ',') {
+      tokens.push({ kind: 'comma', raw: ',', start, end: ++i, ...loc });
+      continue;
+    }
+
+    // Strings ("..." or '...')
+    if (ch === '"' || ch === "'") {
+      if (ch === "'") usedRelaxed = true;
+      const quote = ch;
+      i++;
+      let out = '';
+      let closed = false;
+      while (i < len) {
+        const c = text[i];
+        if (c === '\\') {
+          if (i + 1 < len) {
+            const dec = decodeEscape(text, i + 1);
+            out += dec.char;
+            i = dec.nextIndex;
+            continue;
+          }
+          i++;
+          break;
+        }
+        if (c === quote) {
+          i++;
+          closed = true;
+          break;
+        }
+        if (c === '\n' || c === '\r') {
+          break;
+        }
+        out += c;
+        i++;
+      }
+      if (!closed) {
+        const raw = text.slice(start, i);
+        lexErrors.push({
+          start,
+          end: Math.max(start + 1, i),
+          line: loc.line,
+          column: loc.column,
+          token: raw,
+          message: `字符串未闭合（缺少 ${quote}）`,
+        });
+        tokens.push({
+          kind: 'string',
+          raw,
+          value: out,
+          start,
+          end: i,
+          ...loc,
+          error: 'unterminated',
+        });
+      } else {
+        tokens.push({
+          kind: 'string',
+          raw: text.slice(start, i),
+          value: out,
+          start,
+          end: i,
+          ...loc,
+        });
+      }
+      continue;
+    }
+
+    // Numbers (supports optional +/-, leading dot, hex 0x..., scientific notation)
+    if (
+      isDigit(ch) ||
+      ((ch === '-' || ch === '+') &&
+        i + 1 < len &&
+        (isDigit(text[i + 1]) || text[i + 1] === '.' || text.slice(i + 1, i + 9) === 'Infinity')) ||
+      (ch === '.' && i + 1 < len && isDigit(text[i + 1]))
+    ) {
+      // Handle -Infinity / +Infinity
+      if ((ch === '-' || ch === '+') && text.slice(i + 1, i + 9) === 'Infinity') {
+        usedRelaxed = true;
+        i += 9;
+        tokens.push({
+          kind: 'ident',
+          raw: text.slice(start, i),
+          start,
+          end: i,
+          ...loc,
+        });
+        continue;
+      }
+
+      if (ch === '+' || ch === '.') usedRelaxed = true;
+      if (ch === '-' || ch === '+') i++;
+
+      if (text[i] === '0' && (text[i + 1] === 'x' || text[i + 1] === 'X')) {
+        usedRelaxed = true;
+        i += 2;
+        while (i < len && /[0-9a-fA-F]/.test(text[i])) i++;
+      } else {
+        while (i < len && isDigit(text[i])) i++;
+        if (text[i] === '.') {
+          i++;
+          while (i < len && isDigit(text[i])) i++;
+        }
+        if (text[i] === 'e' || text[i] === 'E') {
+          i++;
+          if (text[i] === '+' || text[i] === '-') i++;
+          while (i < len && isDigit(text[i])) i++;
+        }
+      }
+
+      // Check for trailing invalid identifier characters glued to number (e.g. 123abc)
+      if (i < len && /[A-Za-z_$]/.test(text[i])) {
+        while (i < len && /[A-Za-z0-9_$-]/.test(text[i])) i++;
+        const raw = text.slice(start, i);
+        lexErrors.push({
+          start,
+          end: i,
+          line: loc.line,
+          column: loc.column,
+          token: raw,
+          message: `无效数字 "${raw}"`,
+        });
+        tokens.push({ kind: 'invalid', raw, start, end: i, ...loc });
+        continue;
+      }
+
+      const raw = text.slice(start, i);
+      const num = Number(raw);
+      if (Number.isNaN(num)) {
+        lexErrors.push({
+          start,
+          end: i,
+          line: loc.line,
+          column: loc.column,
+          token: raw,
+          message: `无法解析数字 "${raw}"`,
+        });
+        tokens.push({ kind: 'invalid', raw, start, end: i, ...loc });
+      } else {
+        tokens.push({ kind: 'number', raw, value: num, start, end: i, ...loc });
+      }
+      continue;
+    }
+
+    // Identifiers & MongoDB helpers like ObjectId("..."), ISODate("..."), NumberLong(42)
+    if (isIdentStart(ch)) {
+      i++;
+      while (i < len && isIdentPart(text[i])) i++;
+      const word = text.slice(start, i);
+
+      // Check for MongoDB helper function call: ObjectId("..."), ISODate("..."), NumberLong(123)
+      if (
+        /^(ObjectId|ISODate|UUID|NumberDecimal|NumberLong|NumberInt)$/.test(word) &&
+        text[i] === '('
+      ) {
+        const closeParen = text.indexOf(')', i + 1);
+        if (closeParen !== -1 && closeParen - i <= 80) {
+          const inner = text.slice(i + 1, closeParen).trim();
+          const strMatch = inner.match(/^(['"])(.*)\1$/);
+          const numMatch = inner.match(/^-?\d+$/);
+          if (strMatch && /^(ObjectId|ISODate|UUID|NumberDecimal)$/.test(word)) {
+            usedRelaxed = true;
+            i = closeParen + 1;
+            tokens.push({
+              kind: 'string',
+              raw: text.slice(start, i),
+              value: strMatch[2],
+              start,
+              end: i,
+              ...loc,
+            });
+            continue;
+          }
+          if ((numMatch || (strMatch && /^-?\d+$/.test(strMatch[2]))) && /^Number(Long|Int)$/.test(word)) {
+            usedRelaxed = true;
+            i = closeParen + 1;
+            const nVal = Number(numMatch ? numMatch[0] : strMatch![2]);
+            tokens.push({
+              kind: 'number',
+              raw: text.slice(start, i),
+              value: nVal,
+              start,
+              end: i,
+              ...loc,
+            });
+            continue;
+          }
+        }
+      }
+
+      tokens.push({ kind: 'ident', raw: word, start, end: i, ...loc });
+      continue;
+    }
+
+    // Unknown/invalid character
+    i++;
+    const raw = text.slice(start, i);
+    lexErrors.push({
+      start,
+      end: i,
+      line: loc.line,
+      column: loc.column,
+      token: raw,
+      message: `非法字符 "${raw}"`,
+    });
+    tokens.push({ kind: 'invalid', raw, start, end: i, ...loc });
   }
-  return { text: out, changed };
+
+  const eofLoc = pushLoc(len);
+  tokens.push({ kind: 'eof', raw: '', start: len, end: len, ...eofLoc });
+
+  return { tokens, lexErrors, usedRelaxed };
 }
 
-function normalizeSpecialLiterals(text: string): { text: string; changed: boolean } {
-  let current = text;
-  let changed = false;
+class RelaxedJsonParser {
+  private tokens: Token[];
+  private pos = 0;
+  public errors: JsonDiagnostic[];
+  public usedRelaxed: boolean;
 
-  // Handle MongoDB helpers like ObjectId("..."), ISODate("..."), NumberLong(123), NumberInt(123)
-  const mongoReplaced = current.replace(
-    /\b(?:ObjectId|ISODate|UUID|NumberDecimal)\(\s*(['"`])(.*?)\1\s*\)/g,
-    (_m, _q, inner) => {
-      changed = true;
-      return JSON.stringify(inner);
-    }
-  ).replace(
-    /\b(?:NumberLong|NumberInt)\(\s*['"]?(-?\d+)['"]?\s*\)/g,
-    (_m, num) => {
-      changed = true;
-      return num;
-    }
-  );
-  current = mongoReplaced;
+  constructor(tokens: Token[], lexErrors: JsonDiagnostic[], usedRelaxed: boolean) {
+    this.tokens = tokens;
+    this.errors = [...lexErrors];
+    this.usedRelaxed = usedRelaxed;
+  }
 
-  // Replace NaN / Infinity / -Infinity outside quotes (careful simple pass)
-  // jsonrepair already handles Python True/False/None, undefined, JSONP, etc.
-  const nanReplaced = current.replace(
-    /(:|\s|,|\[)(-?Infinity|NaN)(?=\s*[,}\]])/g,
-    (_m, prefix) => {
-      changed = true;
-      return `${prefix}null`;
-    }
-  );
-  current = nanReplaced;
+  private peek(offset = 0): Token {
+    const idx = this.pos + offset;
+    return this.tokens[idx] ?? this.tokens[this.tokens.length - 1];
+  }
 
-  return { text: current, changed };
+  private advance(): Token {
+    const tok = this.peek();
+    if (this.pos < this.tokens.length - 1) this.pos++;
+    return tok;
+  }
+
+  private addError(tok: Token, message: string) {
+    // Avoid duplicating exact same range
+    if (this.errors.some((e) => e.start === tok.start && e.end === tok.end)) return;
+    this.errors.push({
+      start: tok.start,
+      end: Math.max(tok.end, tok.start + 1),
+      line: tok.line,
+      column: tok.column,
+      token: tok.raw || 'EOF',
+      message,
+    });
+  }
+
+  public parseRoot(): unknown {
+    const val = this.parseValue();
+
+    // Check for trailing unexpected tokens
+    const next = this.peek();
+    if (next.kind !== 'eof') {
+      this.addError(next, `JSON 结束后存在多余内容 "${next.raw}"`);
+    }
+
+    return val;
+  }
+
+  private parseValue(): unknown {
+    const tok = this.peek();
+
+    switch (tok.kind) {
+      case 'lbrace':
+        return this.parseObject();
+      case 'lbracket':
+        return this.parseArray();
+      case 'string':
+        this.advance();
+        return tok.value ?? '';
+      case 'number':
+        this.advance();
+        return tok.value ?? 0;
+      case 'ident':
+        return this.parseKeywordLiteral();
+      case 'invalid':
+        this.advance();
+        return null;
+      case 'eof':
+        this.addError(tok, '内容意外结束，缺少值');
+        return null;
+      default:
+        this.addError(tok, `此处应为值，但遇到 "${tok.raw}"`);
+        return null;
+    }
+  }
+
+  private parseKeywordLiteral(): unknown {
+    const tok = this.advance();
+    switch (tok.raw) {
+      case 'true':
+        return true;
+      case 'false':
+        return false;
+      case 'null':
+        return null;
+      case 'True':
+        this.usedRelaxed = true;
+        return true;
+      case 'False':
+        this.usedRelaxed = true;
+        return false;
+      case 'None':
+      case 'undefined':
+      case 'NaN':
+      case 'Infinity':
+      case '-Infinity':
+      case '+Infinity':
+        this.usedRelaxed = true;
+        return null;
+      default:
+        this.addError(tok, `无法识别的值 "${tok.raw}"（字符串需加引号）`);
+        return null;
+    }
+  }
+
+  private parseObject(): Record<string, unknown> {
+    const open = this.advance(); // '{'
+    const obj: Record<string, unknown> = {};
+
+    while (true) {
+      const tok = this.peek();
+
+      if (tok.kind === 'rbrace') {
+        this.advance();
+        return obj;
+      }
+
+      if (tok.kind === 'eof') {
+        this.addError(open, '对象 "{" 未闭合，缺少 "}"');
+        return obj;
+      }
+
+      // Stray comma inside object (e.g. { , "a": 1 } or { "a": 1,, "b": 2 })
+      if (tok.kind === 'comma') {
+        this.addError(tok, '多余的逗号 ","');
+        this.advance();
+        continue;
+      }
+
+      // Expect key (string or valid unquoted identifier followed by ':')
+      if (tok.kind === 'string' || tok.kind === 'ident') {
+        const nextTok = this.peek(1);
+
+        // CRITICAL CHECK: A bare token without ':' (like `verified: False,sefd` before `deleted_at: None`)
+        // MUST be flagged as a syntax error rather than hallucinated as a key!
+        if (nextTok.kind !== 'colon') {
+          if (tok.kind === 'ident') {
+            this.addError(tok, `无效内容 "${tok.raw}"（缺少冒号 ":" 或多余字符）`);
+          } else {
+            this.addError(tok, `键 ${tok.raw} 后缺少冒号 ":"`);
+          }
+          this.advance();
+          continue;
+        }
+
+        // Valid key + colon
+        if (tok.kind === 'ident') this.usedRelaxed = true;
+        const keyName = tok.kind === 'string' ? String(tok.value ?? '') : tok.raw;
+        this.advance(); // consume key
+        this.advance(); // consume ':'
+
+        // Check for missing value immediately before ',' or '}'
+        const valTok = this.peek();
+        if (valTok.kind === 'comma' || valTok.kind === 'rbrace' || valTok.kind === 'eof') {
+          this.addError(valTok.kind === 'eof' ? tok : valTok, `键 "${keyName}" 的冒号后缺少值`);
+          if (valTok.kind === 'comma') this.advance();
+          continue;
+        }
+
+        obj[keyName] = this.parseValue();
+
+        // After value, expect ',' or '}'
+        const sep = this.peek();
+        if (sep.kind === 'comma') {
+          this.advance();
+          // Trailing comma before '}' is allowed in relaxed mode
+          if (this.peek().kind === 'rbrace') {
+            this.usedRelaxed = true;
+          }
+        } else if (sep.kind === 'rbrace') {
+          // Will close on next iteration
+        } else if (sep.kind === 'eof') {
+          this.addError(open, '对象 "{" 未闭合，缺少 "}"');
+          return obj;
+        } else {
+          // Determine whether next token is another valid key (missing comma) or stray garbage
+          const isNextKey =
+            (sep.kind === 'string' || sep.kind === 'ident') && this.peek(1).kind === 'colon';
+          if (isNextKey) {
+            this.addError(sep, `此处前缺少逗号 ","`);
+          } else {
+            this.addError(sep, `值后出现无效内容 "${sep.raw}"（缺少逗号 "," 或多余字符）`);
+            this.advance();
+            // Consume optional comma right after the stray token so parsing stays aligned
+            if (this.peek().kind === 'comma') this.advance();
+          }
+        }
+        continue;
+      }
+
+      // Unexpected token in key position
+      this.addError(tok, `对象键位置出现非法内容 "${tok.raw}"`);
+      this.advance();
+    }
+  }
+
+  private parseArray(): unknown[] {
+    const open = this.advance(); // '['
+    const arr: unknown[] = [];
+
+    while (true) {
+      const tok = this.peek();
+
+      if (tok.kind === 'rbracket') {
+        this.advance();
+        return arr;
+      }
+
+      if (tok.kind === 'eof') {
+        this.addError(open, '数组 "[" 未闭合，缺少 "]"');
+        return arr;
+      }
+
+      if (tok.kind === 'comma') {
+        this.addError(tok, '多余的逗号 ","');
+        this.advance();
+        continue;
+      }
+
+      if (tok.kind === 'rbrace' || tok.kind === 'colon') {
+        this.addError(tok, `数组中出现非法符号 "${tok.raw}"`);
+        this.advance();
+        continue;
+      }
+
+      arr.push(this.parseValue());
+
+      const sep = this.peek();
+      if (sep.kind === 'comma') {
+        this.advance();
+        if (this.peek().kind === 'rbracket') {
+          this.usedRelaxed = true;
+        }
+      } else if (sep.kind === 'rbracket') {
+        // Closes next iteration
+      } else if (sep.kind === 'eof') {
+        this.addError(open, '数组 "[" 未闭合，缺少 "]"');
+        return arr;
+      } else {
+        this.addError(sep, `数组元素间缺少逗号 "," 或存在无效内容 "${sep.raw}"`);
+        if (sep.kind === 'invalid' || sep.kind === 'ident') {
+          this.advance();
+        }
+      }
+    }
+  }
 }
 
-function tryUnescapeDoublyEscaped(text: string): { text: string; changed: boolean } {
-  const trimmed = text.trim();
-  // Case 1: Looks like raw escaped JSON without outer quotes: {\"a\": 1, \"b\": \"hi\"}
+function tryUnescapeDoublyEscaped(raw: string): string | null {
+  const trimmed = raw.trim();
   if (
     !trimmed.startsWith('"') &&
     /\\"/.test(trimmed) &&
     (trimmed.includes('{\\"') || trimmed.includes('[\\"') || trimmed.includes('\\":'))
   ) {
-    try {
-      const unwrapped = JSON.parse(`"${trimmed.replace(/(?<!\\)"/g, '\\"')}"`);
-      if (typeof unwrapped === 'string') {
-        return { text: unwrapped, changed: true };
-      }
-    } catch {
-      const manual = trimmed
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, '\\')
-        .replace(/\\n/g, '\n')
-        .replace(/\\t/g, '\t');
-      return { text: manual, changed: true };
-    }
+    return trimmed
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+      .replace(/\\n/g, '\n')
+      .replace(/\\t/g, '\t');
   }
-  return { text, changed: false };
+  return null;
 }
 
-function tryParseNdjson(text: string): { ok: boolean; value?: unknown[] } {
-  const lines = text
+function tryParseStrict(raw: string): { ok: true; value: unknown; unwrapped: boolean } | { ok: false } {
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed === 'string') {
+      const inner = parsed.trim();
+      if (
+        (inner.startsWith('{') && inner.endsWith('}')) ||
+        (inner.startsWith('[') && inner.endsWith(']'))
+      ) {
+        try {
+          return { ok: true, value: JSON.parse(inner), unwrapped: true };
+        } catch {
+          // keep string
+        }
+      }
+    }
+    return { ok: true, value: parsed, unwrapped: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function tryParseNdjsonStrictOrRelaxed(raw: string): { ok: boolean; value?: unknown[] } {
+  const lines = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
   if (lines.length < 2) return { ok: false };
+  if (!lines.every((l) => (l.startsWith('{') && l.endsWith('}')) || (l.startsWith('[') && l.endsWith(']')))) {
+    return { ok: false };
+  }
 
   const items: unknown[] = [];
   for (const line of lines) {
-    try {
-      const repaired = jsonrepair(line);
-      items.push(JSON.parse(repaired));
-    } catch {
-      return { ok: false };
-    }
+    const ls = buildLineStarts(line);
+    const { tokens, lexErrors, usedRelaxed } = tokenizeRelaxedJson(line, ls);
+    const parser = new RelaxedJsonParser(tokens, lexErrors, usedRelaxed);
+    const val = parser.parseRoot();
+    if (parser.errors.length > 0) return { ok: false };
+    items.push(val);
   }
   return { ok: true, value: items };
 }
 
 /**
- * Super-forgiving JSON parser & auto-repair engine.
- * First attempts strict JSON.parse, then cascades through intelligent normalization + jsonrepair.
+ * Parses standard & relaxed JSON (comments, single quotes, unquoted keys, trailing commas,
+ * Python True/False/None, NaN, MongoDB helpers, escaped strings, NDJSON) while STRICTLY
+ * reporting exact error ranges for genuinely malformed / unparseable syntax.
  */
 export function smartParseJson(rawInput: string): JsonParseOutcome {
-  const trimmed = rawInput.trim();
-  if (!trimmed) {
+  if (!rawInput.trim()) {
     return {
       ok: false,
       strictValid: false,
-      repaired: false,
-      repairsApplied: [],
-      fatalError: '请输入 JSON 内容',
+      relaxedApplied: false,
+      errors: [],
     };
   }
 
-  // Step 1: Strict JSON check
-  try {
-    const parsed = JSON.parse(trimmed);
-    // Special superpower: if strict JSON is actually a JSON-encoded string containing JSON object/array
-    if (typeof parsed === 'string') {
-      const innerTrim = parsed.trim();
-      if (
-        (innerTrim.startsWith('{') && innerTrim.endsWith('}')) ||
-        (innerTrim.startsWith('[') && innerTrim.endsWith(']'))
-      ) {
-        try {
-          const innerVal = JSON.parse(jsonrepair(innerTrim));
-          return {
-            ok: true,
-            value: innerVal,
-            strictValid: true,
-            repaired: true,
-            repairedJson: JSON.stringify(innerVal, null, 2),
-            repairsApplied: ['检测到双重转义的 JSON 字符串，已自动展开为结构化对象'],
-          };
-        } catch {
-          // keep as normal string
-        }
-      }
-    }
-
+  // 1. Fast path: strict JSON
+  const strict = tryParseStrict(rawInput);
+  if (strict.ok) {
     return {
       ok: true,
-      value: parsed,
-      strictValid: true,
-      repaired: false,
-      repairsApplied: [],
+      value: strict.value,
+      strictValid: !strict.unwrapped,
+      relaxedApplied: strict.unwrapped,
+      errors: [],
     };
-  } catch (strictErr) {
-    const strictError = extractStrictError(trimmed, strictErr);
-    const repairsApplied: string[] = [];
-    let candidate = trimmed;
+  }
 
-    // Step 2: Strip markdown fences
-    const fenced = stripMarkdownFences(candidate);
-    if (fenced.changed) {
-      candidate = fenced.text;
-      repairsApplied.push('已自动剥离 Markdown 代码块标记 (```)');
-    }
-
-    // Step 3: Unescape raw backslash-escaped JSON
-    const unescaped = tryUnescapeDoublyEscaped(candidate);
-    if (unescaped.changed) {
-      candidate = unescaped.text;
-      repairsApplied.push('已自动反转义被转义的引号 (\\")');
-    }
-
-    // Step 4: Strip Python # comments
-    const noHash = stripPythonHashComments(candidate);
-    if (noHash.changed) {
-      candidate = noHash.text;
-      repairsApplied.push('已自动移除 Python 风格 # 注释');
-    }
-
-    // Step 5: MongoDB & NaN/Infinity literals
-    const normalized = normalizeSpecialLiterals(candidate);
-    if (normalized.changed) {
-      candidate = normalized.text;
-      repairsApplied.push('已转换特殊字面量（MongoDB ObjectId/ISODate 或 NaN/Infinity）');
-    }
-
-    // Step 6: Run jsonrepair (handles single quotes, unquoted keys, trailing commas,
-    // JS comments, Python True/False/None, missing brackets/commas, JSONP, truncated JSON, etc.)
-    try {
-      const repairedText = jsonrepair(candidate);
-      const parsed = JSON.parse(repairedText);
-
-      // Detect what kind of syntax repairs happened for clear user feedback
-      if (/\/\/|\/\*/.test(trimmed)) repairsApplied.push('已移除 JS 注释（// 或 /* */）');
-      if (/'[^']*'\s*:/.test(trimmed) || /:\s*'[^']*'/.test(trimmed)) {
-        repairsApplied.push('已将单引号替换为标准双引号');
-      }
-      if (/,\s*[}\]]/.test(trimmed)) repairsApplied.push('已清除多余的尾随逗号');
-      if (/\b(True|False|None)\b/.test(trimmed)) {
-        repairsApplied.push('已转换 Python 布尔/空值（True/False/None）');
-      }
-      if (/\bundefined\b/.test(trimmed)) repairsApplied.push('已将 undefined 转为 null');
-      if (repairsApplied.length === 0) {
-        repairsApplied.push('已智能修复语法错误（未加引号的键名、缺失逗号/括号或截断结构）');
-      }
-
+  // 2. Doubly-escaped raw JSON like {\"a\":1}
+  const unescaped = tryUnescapeDoublyEscaped(rawInput);
+  if (unescaped) {
+    const ls = buildLineStarts(unescaped);
+    const { tokens, lexErrors, usedRelaxed } = tokenizeRelaxedJson(unescaped, ls);
+    const parser = new RelaxedJsonParser(tokens, lexErrors, usedRelaxed);
+    const val = parser.parseRoot();
+    if (parser.errors.length === 0) {
       return {
         ok: true,
-        value: parsed,
+        value: val,
         strictValid: false,
-        repaired: true,
-        repairedJson: repairedText,
-        repairsApplied,
-        strictError,
-      };
-    } catch {
-      // Step 7: Try NDJSON / multi-line JSON objects
-      const ndjson = tryParseNdjson(candidate);
-      if (ndjson.ok && ndjson.value) {
-        repairsApplied.push(`检测到多行独立 JSON（NDJSON），已自动合并为含 ${ndjson.value.length} 项的数组`);
-        return {
-          ok: true,
-          value: ndjson.value,
-          strictValid: false,
-          repaired: true,
-          repairedJson: JSON.stringify(ndjson.value, null, 2),
-          repairsApplied,
-          strictError,
-        };
-      }
-
-      // Step 8: Extract embedded JSON substring from noisy logs (e.g. "[INFO] 2026 payload={...}")
-      const extractCandidates: Array<{ start: number; end: number }> = [];
-      const lastObjEnd = candidate.lastIndexOf('}');
-      const lastArrEnd = candidate.lastIndexOf(']');
-
-      for (let i = 0; i < candidate.length; i++) {
-        const ch = candidate[i];
-        if (ch === '{' && lastObjEnd > i) {
-          extractCandidates.push({ start: i, end: lastObjEnd + 1 });
-        } else if (ch === '[' && lastArrEnd > i) {
-          // Skip short log-level tags like [INFO], [WARN], [2026-12-26]
-          const nextClose = candidate.indexOf(']', i);
-          const tagContent = nextClose > i ? candidate.slice(i + 1, nextClose) : '';
-          const looksLikeLogTag =
-            nextClose > i &&
-            nextClose < lastArrEnd &&
-            /^[A-Z0-9_.: -]{1,32}$/i.test(tagContent) &&
-            !tagContent.includes('"') &&
-            !tagContent.includes(',');
-          if (!looksLikeLogTag) {
-            extractCandidates.push({ start: i, end: lastArrEnd + 1 });
-          }
-        }
-        if (extractCandidates.length >= 12) break;
-      }
-
-      for (const { start, end } of extractCandidates) {
-        const extracted = candidate.slice(start, end);
-        try {
-          const repairedSub = jsonrepair(extracted);
-          const parsedSub = JSON.parse(repairedSub);
-          if (parsedSub !== null && typeof parsedSub === 'object') {
-            repairsApplied.push('已从日志/杂乱前缀文本中智能提取并修复核心 JSON 片段');
-            return {
-              ok: true,
-              value: parsedSub,
-              strictValid: false,
-              repaired: true,
-              repairedJson: repairedSub,
-              repairsApplied,
-              strictError,
-            };
-          }
-        } catch {
-          // try next candidate
-        }
-      }
-
-      return {
-        ok: false,
-        strictValid: false,
-        repaired: false,
-        repairsApplied,
-        strictError,
-        fatalError: strictError.message,
+        relaxedApplied: true,
+        errors: [],
       };
     }
   }
+
+  // 3. NDJSON lines (each line is a complete valid JSON object/array)
+  const ndjson = tryParseNdjsonStrictOrRelaxed(rawInput);
+  if (ndjson.ok && ndjson.value) {
+    return {
+      ok: true,
+      value: ndjson.value,
+      strictValid: false,
+      relaxedApplied: true,
+      errors: [],
+    };
+  }
+
+  // 4. Primary relaxed parser directly on original text (preserves exact source offsets!)
+  const lineStarts = buildLineStarts(rawInput);
+  const { tokens, lexErrors, usedRelaxed } = tokenizeRelaxedJson(rawInput, lineStarts);
+  const parser = new RelaxedJsonParser(tokens, lexErrors, usedRelaxed);
+  const parsedValue = parser.parseRoot();
+
+  if (parser.errors.length === 0) {
+    return {
+      ok: true,
+      value: parsedValue,
+      strictValid: !parser.usedRelaxed,
+      relaxedApplied: parser.usedRelaxed,
+      errors: [],
+    };
+  }
+
+  return {
+    ok: false,
+    strictValid: false,
+    relaxedApplied: false,
+    errors: parser.errors,
+  };
 }
 
 export function sortObjectKeysDeep(value: unknown): unknown {
@@ -425,7 +855,7 @@ export function computeJsonStats(value: unknown): JsonStats {
     : value === null
       ? 'null'
       : typeof value === 'object'
-        ? `Object(${Object.keys(value as Record<string, unknown>).length} keys)`
+        ? `Object(${Object.keys(value as Record<string, unknown>).length})`
         : typeof value;
 
   return {
@@ -576,11 +1006,7 @@ export function jsonToYaml(value: unknown, indentLevel = 0): string {
   return String(value);
 }
 
-export const BROKEN_JSON_SAMPLES: Array<{ label: string; description: string; content: string }> = [
-  {
-    label: '常见报错大杂烩',
-    description: '单引号 + 注释 + 尾随逗号 + 未加引号的 Key + Python 布尔值',
-    content: `// 接口返回日志快照
+export const DEFAULT_JSON_SAMPLE = `// 接口返回日志快照
 {
   user_id: 10086,
   'name': 'HuangBox',
@@ -593,28 +1019,4 @@ export const BROKEN_JSON_SAMPLES: Array<{ label: string; description: string; co
     version: '1.0',
     score: NaN,
   },
-}`,
-  },
-  {
-    label: '截断的残缺 JSON',
-    description: '日志被截断、缺少闭合引号和括号',
-    content: `{"code": 200, "msg": "success", "data": {"items": [{"id": 1, "title": "第一条"}, {"id": 2, "title": "被截断的字`,
-  },
-  {
-    label: '双重转义字符串',
-    description: '日志或 Redis 里复制出来的带反斜杠转义 JSON',
-    content: `{\\"requestId\\":\\"req_9981\\",\\"status\\":\\"ok\\",\\"payload\\":{\\"retries\\":3,\\"enabled\\":true}}`,
-  },
-  {
-    label: '带日志前缀 + MongoDB',
-    description: '带时间戳日志前缀与 ObjectId / ISODate',
-    content: `[INFO] 2026-12-26 15:40:00 response= { _id: ObjectId("65a1f2b3c4d5e6f7a8b9c0d1"), createdAt: ISODate("2026-12-26T07:40:00Z"), count: NumberLong(42), }`,
-  },
-  {
-    label: '多行 NDJSON 日志',
-    description: '每行一个独立 JSON，自动合并为数组',
-    content: `{"ts": 1735200001, "level": "INFO", "msg": "server started"}
-{"ts": 1735200002, "level": "WARN", "msg": "high memory", "usage": 84.5}
-{"ts": 1735200003, "level": "ERROR", "msg": "timeout", "retry": true}`,
-  },
-];
+}`;

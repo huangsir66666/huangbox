@@ -65,17 +65,9 @@ export function Sidebar({
             <Sparkles className="h-4.5 w-4.5" />
           </div>
           {!collapsed && (
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-base font-bold tracking-tight text-slate-900 dark:text-white">
-                  HuangBox
-                </span>
-                <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
-                  v1.0
-                </span>
-              </div>
-              <p className="truncate text-[11px] text-slate-400">全栈个人效率工具箱</p>
-            </div>
+            <span className="truncate text-base font-bold tracking-tight text-slate-900 dark:text-white">
+              HuangBox
+            </span>
           )}
         </button>
 

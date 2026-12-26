@@ -8,7 +8,6 @@ import {
   AlertCircle,
   CheckCircle2,
   Braces,
-  Server,
   Trash2,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
@@ -149,28 +148,14 @@ export function CurlToPythonTool({
     <div className="flex h-full flex-col gap-4 p-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 text-white shadow-md shadow-cyan-500/20">
-            <Terminal className="h-5 w-5" />
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-blue-600 text-white shadow-sm">
+            <Terminal className="h-4 w-4" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-bold text-slate-900 dark:text-white">
-                cURL 转 Python & 接口实测
-              </h1>
-              <span className="inline-flex items-center gap-1 rounded-full bg-cyan-50 px-2 py-0.5 text-[11px] font-semibold text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300">
-                <Server className="h-3 w-3" />
-                支持后端无跨域实测
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              兼容 Chrome DevTools 复制的 Bash / Windows CMD 格式，自动拆解 Query、Cookie、Headers 与 JSON Body
-            </p>
-          </div>
+          <h1 className="text-base font-bold text-slate-900 dark:text-white">cURL 转 Python</h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-xs font-medium text-slate-400">示例：</span>
           {CURL_SAMPLES.map((s) => (
             <button
               key={s.label}
@@ -179,7 +164,7 @@ export function CurlToPythonTool({
                 setCurlInput(s.command);
                 setProxyResp(null);
               }}
-              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:border-cyan-400 hover:bg-cyan-50 hover:text-cyan-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:border-cyan-500/50"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:border-cyan-400 hover:text-cyan-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300"
             >
               {s.label}
             </button>

@@ -15,7 +15,6 @@ import {
   ExternalLink,
   Braces,
   Sparkles,
-  Server,
   Loader2,
   Trash2,
 } from 'lucide-react';
@@ -357,24 +356,11 @@ export function QrCodecTool({
     <div className="flex h-full flex-col gap-4 p-5">
       {/* Header & Mode Switch */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-md shadow-emerald-500/20">
-            <QrCode className="h-5 w-5" />
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-sm">
+            <QrCode className="h-4 w-4" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-bold text-slate-900 dark:text-white">
-                二维码编码 & 多引擎解码
-              </h1>
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-                <Server className="h-3 w-3" />
-                支持远程图片与增强解码
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              定制颜色/Logo/Wi-Fi 二维码；支持拖拽上传、Ctrl+V 粘贴截图、摄像头扫码与远程链接解码
-            </p>
-          </div>
+          <h1 className="text-base font-bold text-slate-900 dark:text-white">二维码编解码</h1>
         </div>
 
         <div className="flex rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-slate-700 dark:bg-slate-800">
