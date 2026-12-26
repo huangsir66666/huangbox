@@ -23,6 +23,7 @@ export interface ToolDefinition {
   shortName: string;
   description: string;
   category: ToolCategory;
+  parentId?: string;
   icon: LucideIcon;
   accentFrom: string;
   accentTo: string;

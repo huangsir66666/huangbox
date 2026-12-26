@@ -2,6 +2,7 @@ import { jsonrepair } from 'jsonrepair';
 import { jsonToPythonLiteral } from './jsonEngine';
 
 export type PythonTarget = 'requests' | 'curl_cffi';
+export type PythonLogStyle = 'print' | 'loguru';
 
 export interface ParsedCurl {
   url: string;
@@ -536,10 +537,16 @@ function indentBlock(code: string, spaces: number): string {
 export function generatePythonCode(
   parsed: ParsedCurl,
   target: PythonTarget,
-  options: { isAsync?: boolean; useSession?: boolean; includePrint?: boolean } = {}
+  options: {
+    isAsync?: boolean;
+    useSession?: boolean;
+    includePrint?: boolean;
+    logStyle?: PythonLogStyle;
+  } = {}
 ): string {
-  const { isAsync = false, useSession = false, includePrint = true } = options;
+  const { isAsync = false, useSession = false, includePrint = true, logStyle = 'print' } = options;
   const funcName = buildRequestFuncName(parsed.baseUrl);
+  const needsSessionParam = useSession || (target === 'curl_cffi' && isAsync);
 
   const lines: string[] = [];
 
@@ -556,10 +563,13 @@ export function generatePythonCode(
   } else {
     lines.push('import requests');
   }
+  if (includePrint && logStyle === 'loguru') {
+    lines.push('from loguru import logger');
+  }
 
   lines.push('');
   lines.push('');
-  lines.push(`${isAsync ? 'async ' : ''}def ${funcName}():`);
+  lines.push(`${isAsync ? 'async ' : ''}def ${funcName}(${needsSessionParam ? 'session' : ''}):`);
 
   const bodyLines: string[] = [];
   bodyLines.push(`url = ${JSON.stringify(parsed.baseUrl)}`);
@@ -640,7 +650,8 @@ export function generatePythonCode(
   if (parsed.insecure) callArgs.push('verify=False');
   if (parsed.proxy) callArgs.push('proxies=proxies');
   if (parsed.followRedirects) callArgs.push('allow_redirects=True');
-  if (target === 'curl_cffi' && !isAsync) {
+  // Non-session sync curl_cffi keeps impersonate on the request call; session mode sets it in __main__
+  if (target === 'curl_cffi' && !needsSessionParam) {
     callArgs.push('impersonate="chrome"');
   }
 
@@ -651,7 +662,6 @@ export function generatePythonCode(
   bodyLines.push('');
 
   if (target === 'curl_cffi' && isAsync) {
-    bodyLines.push('session = AsyncSession(impersonate="chrome")');
     const callPrefix = isStandardMethod
       ? `await session.${methodLower}(`
       : `await session.request(${JSON.stringify(parsed.method)}, `;
@@ -660,7 +670,6 @@ export function generatePythonCode(
       bodyLines.push(`    ${arg},`);
     }
     bodyLines.push(')');
-    bodyLines.push('return response');
   } else if (target === 'requests' && isAsync) {
     const fnRef = isStandardMethod
       ? useSession
@@ -669,9 +678,6 @@ export function generatePythonCode(
       : useSession
         ? 'session.request'
         : 'requests.request';
-    if (useSession) {
-      bodyLines.push('session = requests.Session()');
-    }
     const innerArgs = isStandardMethod ? callArgs : [JSON.stringify(parsed.method), ...callArgs];
     bodyLines.push('response = await asyncio.to_thread(');
     bodyLines.push(`    ${fnRef},`);
@@ -679,12 +685,7 @@ export function generatePythonCode(
       bodyLines.push(`    ${arg},`);
     }
     bodyLines.push(')');
-    bodyLines.push('return response');
   } else {
-    // Sync (requests or curl_cffi)
-    if (useSession) {
-      bodyLines.push('session = requests.Session()');
-    }
     const caller = useSession ? 'session' : 'requests';
     const callPrefix = isStandardMethod
       ? `${caller}.${methodLower}(`
@@ -694,22 +695,34 @@ export function generatePythonCode(
       bodyLines.push(`    ${arg},`);
     }
     bodyLines.push(')');
-    bodyLines.push('return response');
+  }
+
+  if (includePrint) {
+    const logFn = logStyle === 'loguru' ? 'logger.info' : 'print';
+    bodyLines.push(`${logFn}(response.status_code)`);
+    bodyLines.push(`${logFn}(response.text)`);
   }
 
   lines.push(indentBlock(bodyLines.join('\n'), 4));
 
-  if (includePrint) {
-    lines.push('');
-    lines.push('');
-    lines.push('if __name__ == "__main__":');
-    if (isAsync) {
-      lines.push(`    resp = asyncio.run(${funcName}())`);
+  // Always keep __main__ entry block
+  lines.push('');
+  lines.push('');
+  lines.push('if __name__ == "__main__":');
+  if (needsSessionParam) {
+    if (target === 'curl_cffi' && isAsync) {
+      lines.push('    session = AsyncSession(impersonate="chrome")');
+    } else if (target === 'curl_cffi') {
+      lines.push('    session = requests.Session(impersonate="chrome")');
     } else {
-      lines.push(`    resp = ${funcName}()`);
+      lines.push('    session = requests.Session()');
     }
-    lines.push('    print(resp.status_code)');
-    lines.push('    print(resp.text)');
+  }
+  const callExpr = `${funcName}(${needsSessionParam ? 'session' : ''})`;
+  if (isAsync) {
+    lines.push(`    asyncio.run(${callExpr})`);
+  } else {
+    lines.push(`    ${callExpr}`);
   }
 
   return lines.join('\n');

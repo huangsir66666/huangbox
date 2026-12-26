@@ -29,6 +29,7 @@ import {
 } from '../../utils/jsonEngine';
 import { JsonTreeView } from '../../components/JsonTreeView';
 import { JsonCodeEditor, type JsonCodeEditorHandle } from '../../components/JsonCodeEditor';
+import { useLocalStorageState } from '../../hooks/useLocalStorageState';
 
 type OutputView = 'formatted' | 'tree' | 'query' | 'typescript' | 'python' | 'yaml';
 
@@ -37,13 +38,13 @@ export function JsonFormatterTool({
   onConsumeHandoff,
   onNotify,
 }: ToolComponentProps) {
-  const [input, setInput] = useState<string>(DEFAULT_JSON_SAMPLE);
-  const [indent, setIndent] = useState<2 | 4 | '\t'>(2);
-  const [sortKeys, setSortKeys] = useState(false);
-  const [minified, setMinified] = useState(false);
-  const [view, setView] = useState<OutputView>('formatted');
+  const [input, setInput] = useLocalStorageState<string>('huangbox:json:input', DEFAULT_JSON_SAMPLE);
+  const [indent, setIndent] = useLocalStorageState<2 | 4 | '\t'>('huangbox:json:indent', 2);
+  const [sortKeys, setSortKeys] = useLocalStorageState<boolean>('huangbox:json:sortKeys', false);
+  const [minified, setMinified] = useLocalStorageState<boolean>('huangbox:json:minified', false);
+  const [view, setView] = useLocalStorageState<OutputView>('huangbox:json:view', 'formatted');
   const [treeSearch, setTreeSearch] = useState('');
-  const [pathQuery, setPathQuery] = useState('$');
+  const [pathQuery, setPathQuery] = useLocalStorageState<string>('huangbox:json:pathQuery', '$');
   const editorRef = useRef<JsonCodeEditorHandle>(null);
 
   useEffect(() => {

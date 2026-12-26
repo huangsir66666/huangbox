@@ -51,7 +51,9 @@ export function HomeOverview({
 
       {/* Clean Tool Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {tools.map((tool) => {
+        {tools
+          .filter((tool) => !tool.parentId)
+          .map((tool) => {
           const Icon = tool.icon;
           const isFav = favorites.includes(tool.id);
           return (

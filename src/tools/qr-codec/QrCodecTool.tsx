@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
+import { useLocalStorageState } from '../../hooks/useLocalStorageState';
 
 type QrMode = 'encode' | 'decode';
 type ContentPreset = 'text' | 'wifi';
@@ -36,19 +37,19 @@ export function QrCodecTool({
   onNotify,
   serverOnline,
 }: ToolComponentProps) {
-  const [mode, setMode] = useState<QrMode>('encode');
+  const [mode, setMode] = useLocalStorageState<QrMode>('huangbox:qr:mode', 'encode');
 
   // Encode state
-  const [preset, setPreset] = useState<ContentPreset>('text');
-  const [text, setText] = useState('https://github.com/huangbox');
-  const [wifiSsid, setWifiSsid] = useState('');
-  const [wifiPass, setWifiPass] = useState('');
-  const [wifiEnc, setWifiEnc] = useState<'WPA' | 'WEP' | 'nopass'>('WPA');
-  const [size, setSize] = useState(320);
-  const [margin, setMargin] = useState(2);
-  const [ecc, setEcc] = useState<EccLevel>('M');
-  const [fgColor, setFgColor] = useState('#0f172a');
-  const [bgColor, setBgColor] = useState('#ffffff');
+  const [preset, setPreset] = useLocalStorageState<ContentPreset>('huangbox:qr:preset', 'text');
+  const [text, setText] = useLocalStorageState<string>('huangbox:qr:text', 'https://github.com/huangsir66666/huangbox');
+  const [wifiSsid, setWifiSsid] = useLocalStorageState<string>('huangbox:qr:wifiSsid', '');
+  const [wifiPass, setWifiPass] = useLocalStorageState<string>('huangbox:qr:wifiPass', '');
+  const [wifiEnc, setWifiEnc] = useLocalStorageState<'WPA' | 'WEP' | 'nopass'>('huangbox:qr:wifiEnc', 'WPA');
+  const [size, setSize] = useLocalStorageState<number>('huangbox:qr:size', 320);
+  const [margin, setMargin] = useLocalStorageState<number>('huangbox:qr:margin', 2);
+  const [ecc, setEcc] = useLocalStorageState<EccLevel>('huangbox:qr:ecc', 'M');
+  const [fgColor, setFgColor] = useLocalStorageState<string>('huangbox:qr:fgColor', '#0f172a');
+  const [bgColor, setBgColor] = useLocalStorageState<string>('huangbox:qr:bgColor', '#ffffff');
   const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -58,7 +59,7 @@ export function QrCodecTool({
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [remoteUrl, setRemoteUrl] = useState('');
   const [decoding, setDecoding] = useState(false);
-  const [history, setHistory] = useState<DecodeRecord[]>([]);
+  const [history, setHistory] = useLocalStorageState<DecodeRecord[]>('huangbox:qr:history', []);
   const [cameraActive, setCameraActive] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);

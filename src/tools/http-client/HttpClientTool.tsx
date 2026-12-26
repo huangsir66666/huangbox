@@ -5,14 +5,21 @@ import {
   Trash2,
   Loader2,
   Copy,
-  Braces,
   AlertCircle,
   Clock,
   Wand2,
+  Eye,
+  Code2,
+  TreePine,
+  FileText,
+  ExternalLink,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import type { HttpHandoffPayload } from '../../utils/curlParser';
 import { formatJsonOutput, smartParseJson } from '../../utils/jsonEngine';
+import { useLocalStorageState } from '../../hooks/useLocalStorageState';
+import { JsonTreeView } from '../../components/JsonTreeView';
+import { injectBaseTag } from '../html-preview/HtmlPreviewTool';
 
 interface KvRow {
   id: number;
@@ -22,9 +29,11 @@ interface KvRow {
 }
 
 type BodyType = 'none' | 'json' | 'form' | 'raw';
+type RespViewMode = 'pretty' | 'tree' | 'raw' | 'html';
 
 interface HttpResponseState {
   ok: boolean;
+  requestUrl?: string;
   status?: number;
   statusText?: string;
   elapsedMs?: number;
@@ -42,13 +51,64 @@ interface HistoryEntry {
   status?: number;
   time: string;
   snapshot: HttpHandoffPayload;
+  response?: HttpResponseState;
 }
 
 const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
+const LAST_RESPONSE_KEY = 'huangbox:http:lastResponse';
 
-let rowIdSeq = 1;
+// Module-level cache ensures switching tools keeps even large responses with zero loss
+let cachedLastResponse: HttpResponseState | null = null;
+
+function loadInitialResponse(): HttpResponseState | null {
+  if (cachedLastResponse) return cachedLastResponse;
+  try {
+    const raw = localStorage.getItem(LAST_RESPONSE_KEY);
+    if (raw) {
+      cachedLastResponse = JSON.parse(raw) as HttpResponseState;
+      return cachedLastResponse;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function saveLastResponse(resp: HttpResponseState | null) {
+  cachedLastResponse = resp;
+  try {
+    if (!resp) {
+      localStorage.removeItem(LAST_RESPONSE_KEY);
+      return;
+    }
+    // Persist to localStorage if reasonably sized (<= 300KB) so refresh also keeps it
+    const serialized = JSON.stringify(resp);
+    if (serialized.length <= 300_000) {
+      localStorage.setItem(LAST_RESPONSE_KEY, serialized);
+    } else {
+      localStorage.setItem(
+        LAST_RESPONSE_KEY,
+        JSON.stringify({
+          ...resp,
+          body: resp.body?.slice(0, 200_000),
+        })
+      );
+    }
+  } catch {
+    // ignore quota errors; module cache still retains full response
+  }
+}
+
+function isLikelyHtml(contentType?: string, body?: string): boolean {
+  if (contentType && /html/i.test(contentType)) return true;
+  if (!body) return false;
+  const head = body.trim().slice(0, 160);
+  return /^<(?:!doctype|html|head|body|div|section|article|main|table|p|h[1-6]|ul|ol|form|svg|style)\b/i.test(head);
+}
+
+let rowIdSeq = Date.now();
 const makeRow = (key = '', value = '', enabled = true): KvRow => ({
-  id: rowIdSeq++,
+  id: ++rowIdSeq,
   key,
   value,
   enabled,
@@ -57,27 +117,37 @@ const makeRow = (key = '', value = '', enabled = true): KvRow => ({
 export function HttpClientTool({
   handoff,
   onConsumeHandoff,
-  onNavigateTool,
   onNotify,
   serverOnline,
 }: ToolComponentProps) {
-  const [method, setMethod] = useState('GET');
-  const [url, setUrl] = useState('https://httpbin.org/get');
-  const [params, setParams] = useState<KvRow[]>([makeRow('', '')]);
-  const [headers, setHeaders] = useState<KvRow[]>([makeRow('Accept', 'application/json')]);
-  const [bodyType, setBodyType] = useState<BodyType>('none');
-  const [bodyText, setBodyText] = useState('');
-  const [formFields, setFormFields] = useState<KvRow[]>([makeRow('', '')]);
+  const [method, setMethod] = useLocalStorageState<string>('huangbox:http:method', 'GET');
+  const [url, setUrl] = useLocalStorageState<string>('huangbox:http:url', 'https://httpbin.org/get');
+  const [params, setParams] = useLocalStorageState<KvRow[]>('huangbox:http:params', () => [makeRow('', '')]);
+  const [headers, setHeaders] = useLocalStorageState<KvRow[]>('huangbox:http:headers', () => [
+    makeRow('Accept', 'application/json'),
+  ]);
+  const [bodyType, setBodyType] = useLocalStorageState<BodyType>('huangbox:http:bodyType', 'none');
+  const [bodyText, setBodyText] = useLocalStorageState<string>('huangbox:http:bodyText', '');
+  const [formFields, setFormFields] = useLocalStorageState<KvRow[]>('huangbox:http:formFields', () => [
+    makeRow('', ''),
+  ]);
 
-  const [reqTab, setReqTab] = useState<'params' | 'headers' | 'body'>('params');
-  const [respTab, setRespTab] = useState<'body' | 'headers'>('body');
-  const [prettyBody, setPrettyBody] = useState(true);
+  const [reqTab, setReqTab] = useLocalStorageState<'params' | 'headers' | 'body'>('huangbox:http:reqTab', 'params');
+  const [respTab, setRespTab] = useLocalStorageState<'body' | 'headers'>('huangbox:http:respTab', 'body');
+  const [respView, setRespView] = useLocalStorageState<RespViewMode>('huangbox:http:respView', 'pretty');
+  const [allowHtmlScripts, setAllowHtmlScripts] = useLocalStorageState<boolean>('huangbox:http:allowHtmlScripts', false);
+
   const [loading, setLoading] = useState(false);
-  const [response, setResponse] = useState<HttpResponseState | null>(null);
-  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [response, setResponseState] = useState<HttpResponseState | null>(loadInitialResponse);
+  const [history, setHistory] = useLocalStorageState<HistoryEntry[]>('huangbox:http:history', []);
   const [showHistory, setShowHistory] = useState(false);
 
-  const applyPayload = (payload: HttpHandoffPayload) => {
+  const setResponse = (next: HttpResponseState | null) => {
+    setResponseState(next);
+    saveLastResponse(next);
+  };
+
+  const applyPayload = (payload: HttpHandoffPayload, restoredResponse?: HttpResponseState) => {
     setMethod(payload.method || 'GET');
     setUrl(payload.url || '');
     setParams(
@@ -97,7 +167,9 @@ export function HttpClientTool({
         ? payload.formFields.map((f) => makeRow(f.key, f.value, f.enabled))
         : [makeRow('', '')]
     );
-    setResponse(null);
+    if (restoredResponse !== undefined) {
+      setResponse(restoredResponse);
+    }
     if (payload.bodyType !== 'none') setReqTab('body');
     else if (payload.headers.length > 0) setReqTab('headers');
     else setReqTab('params');
@@ -138,15 +210,30 @@ export function HttpClientTool({
     }
   }, [url, params]);
 
+  const parsedJsonResponse = useMemo(() => {
+    if (!response?.ok || !response.body) return null;
+    const parsed = smartParseJson(response.body);
+    return parsed.ok ? parsed.value : null;
+  }, [response]);
+
+  const responseIsHtml = useMemo(
+    () => Boolean(response?.ok && isLikelyHtml(response.contentType, response.body)),
+    [response]
+  );
+
   const formattedResponseBody = useMemo(() => {
     if (!response?.body) return '';
-    if (!prettyBody) return response.body;
-    try {
-      return JSON.stringify(JSON.parse(response.body), null, 2);
-    } catch {
-      return response.body;
+    if (respView === 'raw') return response.body;
+    if (parsedJsonResponse !== null) {
+      return formatJsonOutput(parsedJsonResponse, 2);
     }
-  }, [response, prettyBody]);
+    return response.body;
+  }, [response, respView, parsedJsonResponse]);
+
+  const renderedHtmlDoc = useMemo(() => {
+    if (!response?.body) return '';
+    return injectBaseTag(response.body, response.requestUrl || finalUrl);
+  }, [response, finalUrl]);
 
   const handleSend = async () => {
     const targetUrl = finalUrl.trim();
@@ -159,6 +246,7 @@ export function HttpClientTool({
       return;
     }
 
+    const normalizedUrl = /^https?:\/\//i.test(targetUrl) ? targetUrl : `https://${targetUrl}`;
     const reqHeaders: Record<string, string> = {};
     for (const h of headers) {
       if (h.enabled && h.key.trim()) {
@@ -203,23 +291,34 @@ export function HttpClientTool({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          url: /^https?:\/\//i.test(targetUrl) ? targetUrl : `https://${targetUrl}`,
+          url: normalizedUrl,
           method,
           headers: reqHeaders,
           body: reqBody,
         }),
       });
       const json = (await resp.json()) as HttpResponseState;
-      setResponse(json);
+      const enriched: HttpResponseState = { ...json, requestUrl: normalizedUrl };
+      setResponse(enriched);
       setRespTab('body');
+
+      // Smart default view: keep pretty for JSON/text, or switch off tree if not JSON
+      if (enriched.ok && respView === 'tree' && !smartParseJson(enriched.body || '').ok) {
+        setRespView('pretty');
+      }
+
+      const compactRespForHistory: HttpResponseState | undefined =
+        enriched.body && enriched.body.length <= 50_000 ? enriched : undefined;
+
       setHistory((prev) => [
         {
           id: Date.now(),
           method,
-          url: targetUrl,
-          status: json.status,
+          url: normalizedUrl,
+          status: enriched.status,
           time: new Date().toLocaleTimeString(),
           snapshot,
+          response: compactRespForHistory,
         },
         ...prev.slice(0, 9),
       ]);
@@ -241,6 +340,14 @@ export function HttpClientTool({
     } else {
       onNotify('JSON 格式有误，无法格式化', 'error');
     }
+  };
+
+  const handleOpenHtmlNewTab = () => {
+    if (!renderedHtmlDoc) return;
+    const blob = new Blob([renderedHtmlDoc], { type: 'text/html;charset=utf-8' });
+    const objUrl = URL.createObjectURL(blob);
+    window.open(objUrl, '_blank', 'noopener,noreferrer');
+    setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
   };
 
   const methodBadgeColor = (m: string) => {
@@ -288,7 +395,7 @@ export function HttpClientTool({
                       key={item.id}
                       type="button"
                       onClick={() => {
-                        applyPayload(item.snapshot);
+                        applyPayload(item.snapshot, item.response);
                         setShowHistory(false);
                       }}
                       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
@@ -452,7 +559,7 @@ export function HttpClientTool({
           </div>
         </div>
 
-        {/* Right: Response Viewer */}
+        {/* Right: Response Viewer (In-Place JSON + HTML Render, Persisted) */}
         <div className="flex min-h-[380px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-3.5 py-2 dark:border-slate-800">
             <div className="flex items-center gap-2 text-xs">
@@ -479,7 +586,7 @@ export function HttpClientTool({
             </div>
 
             {response?.ok && (
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <div className="flex rounded-lg bg-slate-100 p-0.5 text-xs dark:bg-slate-800">
                   <button
                     type="button"
@@ -506,51 +613,106 @@ export function HttpClientTool({
                 </div>
 
                 {respTab === 'body' && (
-                  <button
-                    type="button"
-                    onClick={() => setPrettyBody((p) => !p)}
-                    className={`rounded-lg px-2 py-1 text-xs font-medium ${
-                      prettyBody
-                        ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300'
-                        : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {prettyBody ? 'Pretty' : 'Raw'}
-                  </button>
+                  <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5 text-[11px] dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setRespView('pretty')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                        respView === 'pretty'
+                          ? 'bg-white text-indigo-600 shadow-2xs dark:bg-slate-700 dark:text-indigo-300'
+                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                      }`}
+                    >
+                      <Code2 className="h-3 w-3" />
+                      格式化
+                    </button>
+                    {parsedJsonResponse !== null && (
+                      <button
+                        type="button"
+                        onClick={() => setRespView('tree')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                          respView === 'tree'
+                            ? 'bg-white text-indigo-600 shadow-2xs dark:bg-slate-700 dark:text-indigo-300'
+                            : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                        }`}
+                      >
+                        <TreePine className="h-3 w-3" />
+                        树形
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setRespView('raw')}
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                        respView === 'raw'
+                          ? 'bg-white text-indigo-600 shadow-2xs dark:bg-slate-700 dark:text-indigo-300'
+                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                      }`}
+                    >
+                      <FileText className="h-3 w-3" />
+                      Raw
+                    </button>
+                    {(responseIsHtml || respView === 'html') && (
+                      <button
+                        type="button"
+                        onClick={() => setRespView('html')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                          respView === 'html'
+                            ? 'bg-white text-orange-600 shadow-2xs dark:bg-slate-700 dark:text-orange-300'
+                            : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                        }`}
+                      >
+                        <Eye className="h-3 w-3" />
+                        渲染 HTML
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {respTab === 'body' && respView === 'html' && (
+                  <>
+                    <label className="flex cursor-pointer items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      <input
+                        type="checkbox"
+                        checked={allowHtmlScripts}
+                        onChange={(e) => setAllowHtmlScripts(e.target.checked)}
+                        className="rounded border-slate-300 accent-indigo-600"
+                      />
+                      脚本
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleOpenHtmlNewTab}
+                      className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                      title="新标签打开"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </button>
+                  </>
                 )}
 
                 {response.body && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => onNavigateTool('json-formatter', response.body)}
-                      className="rounded-lg p-1.5 text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-500/15"
-                      title="在 JSON 格式化中打开"
-                    >
-                      <Braces className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await navigator.clipboard.writeText(
-                          respTab === 'body'
-                            ? formattedResponseBody
-                            : JSON.stringify(response.headers, null, 2)
-                        );
-                        onNotify('已复制', 'success');
-                      }}
-                      className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-                      title="复制"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(
+                        respTab === 'body'
+                          ? formattedResponseBody
+                          : JSON.stringify(response.headers, null, 2)
+                      );
+                      onNotify('已复制', 'success');
+                    }}
+                    className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                    title="复制"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
                 )}
               </div>
             )}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-auto p-4">
+          <div className={`min-h-0 flex-1 overflow-auto ${respTab === 'body' && respView === 'html' ? 'p-2' : 'p-4'}`}>
             {!response ? (
               <div className="flex h-full items-center justify-center text-xs text-slate-400">
                 点击「发送」查看响应
@@ -560,11 +722,7 @@ export function HttpClientTool({
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>{response.error}</span>
               </div>
-            ) : respTab === 'body' ? (
-              <pre className="font-mono whitespace-pre-wrap break-all text-[13px] leading-6 text-slate-800 dark:text-slate-100">
-                {formattedResponseBody || '(空响应)'}
-              </pre>
-            ) : (
+            ) : respTab === 'headers' ? (
               <div className="space-y-1.5 font-mono text-xs">
                 {Object.entries(response.headers || {}).map(([k, v]) => (
                   <div
@@ -580,6 +738,26 @@ export function HttpClientTool({
                   </div>
                 ))}
               </div>
+            ) : respView === 'html' ? (
+              <iframe
+                key={`resp-html-${allowHtmlScripts}`}
+                title="HTTP HTML Preview"
+                srcDoc={renderedHtmlDoc}
+                sandbox={allowHtmlScripts ? 'allow-scripts allow-forms allow-popups' : 'allow-popups'}
+                className="h-full w-full rounded-xl border border-slate-200/80 bg-white dark:border-slate-800"
+              />
+            ) : respView === 'tree' && parsedJsonResponse !== null ? (
+              <JsonTreeView
+                data={parsedJsonResponse}
+                onCopyPath={async (path) => {
+                  await navigator.clipboard.writeText(path);
+                  onNotify(`已复制 ${path}`, 'success');
+                }}
+              />
+            ) : (
+              <pre className="font-mono whitespace-pre-wrap break-all text-[13px] leading-6 text-slate-800 dark:text-slate-100">
+                {formattedResponseBody || '(空响应)'}
+              </pre>
             )}
           </div>
         </div>

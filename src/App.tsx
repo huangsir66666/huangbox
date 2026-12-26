@@ -5,26 +5,20 @@ import { HomeOverview } from './components/HomeOverview';
 import { ToastContainer, type ToastItem } from './components/Toast';
 import { TOOLS_REGISTRY, getToolById } from './tools/registry';
 import type { ToolHandoff } from './types/tool';
+import { useLocalStorageState } from './hooks/useLocalStorageState';
 
 const FAVORITES_KEY = 'huangbox:favorites';
 const THEME_KEY = 'huangbox:theme';
 
 export default function App() {
-  const [activeToolId, setActiveToolId] = useState<string | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeToolId, setActiveToolId] = useLocalStorageState<string | null>('huangbox:activeToolId', null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useLocalStorageState<boolean>('huangbox:sidebarCollapsed', false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [serverOnline, setServerOnline] = useState(false);
   const [handoff, setHandoff] = useState<ToolHandoff | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const [favorites, setFavorites] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem(FAVORITES_KEY);
-      return saved ? (JSON.parse(saved) as string[]) : ['json-formatter'];
-    } catch {
-      return ['json-formatter'];
-    }
-  });
+  const [favorites, setFavorites] = useLocalStorageState<string[]>(FAVORITES_KEY, ['json-formatter']);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -44,14 +38,6 @@ export default function App() {
       // ignore
     }
   }, [darkMode]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(FAVORITES_KEY, JSON.stringify(favorites));
-    } catch {
-      // ignore
-    }
-  }, [favorites]);
 
   // Poll backend health lightly
   useEffect(() => {

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import {
   Terminal,
   Copy,
@@ -14,9 +14,11 @@ import {
   generatePythonCode,
   parseCurl,
   parsedCurlToHttpPayload,
+  type PythonLogStyle,
   type PythonTarget,
 } from '../../utils/curlParser';
 import { PythonCodeBlock } from '../../components/PythonCodeBlock';
+import { useLocalStorageState } from '../../hooks/useLocalStorageState';
 
 const TARGET_OPTIONS: Array<{ id: PythonTarget; label: string }> = [
   { id: 'requests', label: 'requests' },
@@ -24,14 +26,24 @@ const TARGET_OPTIONS: Array<{ id: PythonTarget; label: string }> = [
 ];
 
 export function CurlToPythonTool({
+  handoff,
+  onConsumeHandoff,
   onNavigateTool,
   onNotify,
 }: ToolComponentProps) {
-  const [curlInput, setCurlInput] = useState(CURL_SAMPLES[0].command);
-  const [target, setTarget] = useState<PythonTarget>('requests');
-  const [isAsync, setIsAsync] = useState(false);
-  const [useSession, setUseSession] = useState(false);
-  const [includePrint, setIncludePrint] = useState(true);
+  const [curlInput, setCurlInput] = useLocalStorageState<string>('huangbox:curl:input', CURL_SAMPLES[0].command);
+  const [target, setTarget] = useLocalStorageState<PythonTarget>('huangbox:curl:target', 'curl_cffi');
+  const [isAsync, setIsAsync] = useLocalStorageState<boolean>('huangbox:curl:isAsync', false);
+  const [useSession, setUseSession] = useLocalStorageState<boolean>('huangbox:curl:useSession', true);
+  const [includePrint, setIncludePrint] = useLocalStorageState<boolean>('huangbox:curl:includePrint', true);
+  const [logStyle, setLogStyle] = useLocalStorageState<PythonLogStyle>('huangbox:curl:logStyle', 'loguru');
+
+  useEffect(() => {
+    if (handoff?.content) {
+      setCurlInput(handoff.content);
+      onConsumeHandoff?.();
+    }
+  }, [handoff, onConsumeHandoff, setCurlInput]);
 
   const parsedResult = useMemo(() => parseCurl(curlInput), [curlInput]);
 
@@ -46,8 +58,9 @@ export function CurlToPythonTool({
       isAsync,
       useSession,
       includePrint,
+      logStyle,
     });
-  }, [parsedResult, target, isAsync, useSession, includePrint]);
+  }, [parsedResult, target, isAsync, useSession, includePrint, logStyle]);
 
   const handleCopy = async () => {
     if (!pythonCode) return;
@@ -230,15 +243,43 @@ export function CurlToPythonTool({
                 </label>
               )}
 
-              <label className="flex cursor-pointer items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
-                <input
-                  type="checkbox"
-                  checked={includePrint}
-                  onChange={(e) => setIncludePrint(e.target.checked)}
-                  className="rounded border-slate-300 accent-indigo-600"
-                />
-                Print
-              </label>
+              <div className="flex items-center gap-1.5">
+                <label className="flex cursor-pointer items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={includePrint}
+                    onChange={(e) => setIncludePrint(e.target.checked)}
+                    className="rounded border-slate-300 accent-indigo-600"
+                  />
+                  输出
+                </label>
+                {includePrint && (
+                  <div className="flex rounded-lg bg-slate-100 p-0.5 text-[11px] dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setLogStyle('print')}
+                      className={`rounded-md px-1.5 py-0.5 font-mono font-medium transition ${
+                        logStyle === 'print'
+                          ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
+                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                      }`}
+                    >
+                      print
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLogStyle('loguru')}
+                      className={`rounded-md px-1.5 py-0.5 font-mono font-medium transition ${
+                        logStyle === 'loguru'
+                          ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
+                          : 'text-slate-500 hover:text-slate-700 dark:text-slate-400'
+                      }`}
+                    >
+                      loguru
+                    </button>
+                  </div>
+                )}
+              </div>
 
               <button
                 type="button"

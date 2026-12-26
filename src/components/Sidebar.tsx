@@ -38,9 +38,18 @@ export function Sidebar({
   onToggleDark,
   onOpenPalette,
 }: SidebarProps) {
-  const favoriteTools = tools.filter((t) => favorites.includes(t.id));
+  const topLevelTools = tools.filter((t) => !t.parentId);
+  const childrenByParent = tools.reduce<Record<string, ToolDefinition[]>>((acc, tool) => {
+    if (tool.parentId) {
+      acc[tool.parentId] = acc[tool.parentId] ?? [];
+      acc[tool.parentId].push(tool);
+    }
+    return acc;
+  }, {});
 
-  const grouped = tools.reduce<Partial<Record<ToolCategory, ToolDefinition[]>>>((acc, tool) => {
+  const favoriteTools = topLevelTools.filter((t) => favorites.includes(t.id));
+
+  const grouped = topLevelTools.reduce<Partial<Record<ToolCategory, ToolDefinition[]>>>((acc, tool) => {
     const arr = acc[tool.category] ?? [];
     arr.push(tool);
     acc[tool.category] = arr;
@@ -159,17 +168,44 @@ export function Sidebar({
               </div>
             )}
             <div className="space-y-1">
-              {list.map((tool) => (
-                <NavToolItem
-                  key={tool.id}
-                  tool={tool}
-                  active={activeToolId === tool.id}
-                  collapsed={collapsed}
-                  isFav={favorites.includes(tool.id)}
-                  onSelect={() => onSelectTool(tool.id)}
-                  onToggleFav={() => onToggleFavorite(tool.id)}
-                />
-              ))}
+              {list.map((tool) => {
+                const subTools = childrenByParent[tool.id] || [];
+                return (
+                  <div key={tool.id} className="space-y-0.5">
+                    <NavToolItem
+                      tool={tool}
+                      active={activeToolId === tool.id}
+                      collapsed={collapsed}
+                      isFav={favorites.includes(tool.id)}
+                      onSelect={() => onSelectTool(tool.id)}
+                      onToggleFav={() => onToggleFavorite(tool.id)}
+                    />
+                    {subTools.length > 0 && !collapsed && (
+                      <div className="ml-5 space-y-0.5 border-l border-slate-200/90 pl-2.5 dark:border-slate-800">
+                        {subTools.map((sub) => {
+                          const SubIcon = sub.icon;
+                          const subActive = activeToolId === sub.id;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => onSelectTool(sub.id)}
+                              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition ${
+                                subActive
+                                  ? 'bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-200 dark:ring-indigo-500/30'
+                                  : 'text-slate-500 hover:bg-slate-100/90 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-200'
+                              }`}
+                            >
+                              <SubIcon className="h-3.5 w-3.5 shrink-0" />
+                              <span className="truncate">{sub.shortName}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         ))}
