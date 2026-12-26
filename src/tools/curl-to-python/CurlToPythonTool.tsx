@@ -3,68 +3,59 @@ import {
   Terminal,
   Copy,
   Download,
-  Play,
-  Loader2,
+  Send,
   AlertCircle,
-  CheckCircle2,
-  Braces,
   Trash2,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import {
   CURL_SAMPLES,
+  buildRequestFuncName,
   generatePythonCode,
   parseCurl,
+  parsedCurlToHttpPayload,
   type PythonTarget,
 } from '../../utils/curlParser';
+import { PythonCodeBlock } from '../../components/PythonCodeBlock';
 
-interface ProxyResponse {
-  ok: boolean;
-  status?: number;
-  statusText?: string;
-  elapsedMs?: number;
-  contentType?: string;
-  sizeBytes?: number;
-  headers?: Record<string, string>;
-  body?: string;
-  error?: string;
-}
-
-const TARGET_OPTIONS: Array<{ id: PythonTarget; label: string; desc: string }> = [
-  { id: 'requests', label: 'requests', desc: '最常用同步库' },
-  { id: 'httpx', label: 'httpx', desc: '现代同步 HTTP/2' },
-  { id: 'httpx_async', label: 'httpx (async)', desc: '现代异步客户端' },
-  { id: 'aiohttp', label: 'aiohttp', desc: '高并发异步请求' },
-  { id: 'urllib', label: 'urllib', desc: '标准库零依赖' },
+const TARGET_OPTIONS: Array<{ id: PythonTarget; label: string }> = [
+  { id: 'requests', label: 'requests' },
+  { id: 'curl_cffi', label: 'curl_cffi' },
 ];
 
 export function CurlToPythonTool({
   onNavigateTool,
   onNotify,
-  serverOnline,
 }: ToolComponentProps) {
   const [curlInput, setCurlInput] = useState(CURL_SAMPLES[0].command);
   const [target, setTarget] = useState<PythonTarget>('requests');
+  const [isAsync, setIsAsync] = useState(false);
   const [useSession, setUseSession] = useState(false);
   const [includePrint, setIncludePrint] = useState(true);
-  const [testing, setTesting] = useState(false);
-  const [proxyResp, setProxyResp] = useState<ProxyResponse | null>(null);
-  const [respTab, setRespTab] = useState<'body' | 'headers'>('body');
 
   const parsedResult = useMemo(() => parseCurl(curlInput), [curlInput]);
 
+  const funcName = useMemo(() => {
+    if (!parsedResult.ok) return 'req_api';
+    return buildRequestFuncName(parsedResult.data.baseUrl);
+  }, [parsedResult]);
+
   const pythonCode = useMemo(() => {
     if (!parsedResult.ok) return '';
-    return generatePythonCode(parsedResult.data, target, { useSession, includePrint });
-  }, [parsedResult, target, useSession, includePrint]);
+    return generatePythonCode(parsedResult.data, target, {
+      isAsync,
+      useSession,
+      includePrint,
+    });
+  }, [parsedResult, target, isAsync, useSession, includePrint]);
 
   const handleCopy = async () => {
     if (!pythonCode) return;
     try {
       await navigator.clipboard.writeText(pythonCode);
-      onNotify('Python 代码已复制到剪贴板', 'success');
+      onNotify('已复制', 'success');
     } catch {
-      onNotify('复制失败，请手动选中复制', 'error');
+      onNotify('复制失败', 'error');
     }
   };
 
@@ -74,58 +65,15 @@ export function CurlToPythonTool({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `request_${target}.py`;
+    a.download = `${funcName}.py`;
     a.click();
     URL.revokeObjectURL(url);
-    onNotify(`已下载 request_${target}.py`, 'success');
   };
 
-  const handleLiveTest = async () => {
+  const handleSendToHttpClient = () => {
     if (!parsedResult.ok) return;
-    if (!serverOnline) {
-      onNotify('后端服务未启动，请使用 npm run dev 启动完整服务后再试', 'error');
-      return;
-    }
-
-    const req = parsedResult.data;
-    const headers: Record<string, string> = { ...req.headers };
-    if (Object.keys(req.cookies).length > 0) {
-      headers['Cookie'] = Object.entries(req.cookies)
-        .map(([k, v]) => `${k}=${v}`)
-        .join('; ');
-    }
-    if (req.auth) {
-      headers['Authorization'] = `Basic ${btoa(`${req.auth.user}:${req.auth.password}`)}`;
-    }
-
-    setTesting(true);
-    setProxyResp(null);
-    try {
-      const resp = await fetch('/api/curl/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: req.url,
-          method: req.method,
-          headers,
-          body: req.bodyRaw,
-          timeoutMs: req.timeout ? req.timeout * 1000 : 15000,
-        }),
-      });
-      const json = (await resp.json()) as ProxyResponse;
-      setProxyResp(json);
-      if (json.ok) {
-        onNotify(`请求完成：HTTP ${json.status} (${json.elapsedMs}ms)`, 'success');
-      } else {
-        onNotify(json.error || '请求失败', 'error');
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '无法连接后端代理接口';
-      setProxyResp({ ok: false, error: msg });
-      onNotify(msg, 'error');
-    } finally {
-      setTesting(false);
-    }
+    const payload = parsedCurlToHttpPayload(parsedResult.data);
+    onNavigateTool('http-client', JSON.stringify(payload));
   };
 
   const methodColor = (method: string) => {
@@ -145,7 +93,7 @@ export function CurlToPythonTool({
   };
 
   return (
-    <div className="flex h-full flex-col gap-4 p-5">
+    <div className="flex h-full flex-col gap-3.5 p-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
@@ -160,10 +108,7 @@ export function CurlToPythonTool({
             <button
               key={s.label}
               type="button"
-              onClick={() => {
-                setCurlInput(s.command);
-                setProxyResp(null);
-              }}
+              onClick={() => setCurlInput(s.command)}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:border-cyan-400 hover:text-cyan-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300"
             >
               {s.label}
@@ -174,7 +119,7 @@ export function CurlToPythonTool({
 
       {/* Parsed Summary Bar */}
       {parsedResult.ok ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-4 py-2.5 text-xs shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-4 py-2 text-xs shadow-2xs dark:border-slate-800 dark:bg-slate-900/80">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <span className={`rounded-md px-2 py-0.5 font-mono font-bold ${methodColor(parsedResult.data.method)}`}>
               {parsedResult.data.method}
@@ -182,37 +127,31 @@ export function CurlToPythonTool({
             <span className="font-mono max-w-md truncate text-slate-700 dark:text-slate-200">
               {parsedResult.data.baseUrl}
             </span>
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+            <div className="hidden items-center gap-1.5 text-[11px] text-slate-400 md:flex">
               <span className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-slate-800">
-                Params: {Object.keys(parsedResult.data.queryParams).length}
+                Params {Object.keys(parsedResult.data.queryParams).length}
               </span>
               <span className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-slate-800">
-                Headers: {Object.keys(parsedResult.data.headers).length}
+                Headers {Object.keys(parsedResult.data.headers).length}
               </span>
               <span className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-slate-800">
-                Cookies: {Object.keys(parsedResult.data.cookies).length}
+                Cookies {Object.keys(parsedResult.data.cookies).length}
               </span>
-              {parsedResult.data.bodyJson !== null && (
-                <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300">
-                  JSON Body
-                </span>
-              )}
             </div>
           </div>
 
           <button
             type="button"
-            disabled={testing}
-            onClick={handleLiveTest}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-60"
+            onClick={handleSendToHttpClient}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-600 to-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:opacity-95"
           >
-            {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-            {testing ? '后端请求中...' : '后端实测请求'}
+            <Send className="h-3.5 w-3.5" />
+            网络请求
           </button>
         </div>
       ) : (
         curlInput.trim() && (
-          <div className="flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+          <div className="flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{parsedResult.error}</span>
           </div>
@@ -222,17 +161,12 @@ export function CurlToPythonTool({
       {/* Main Split Editor */}
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-2">
         {/* Left: cURL input */}
-        <div className="flex min-h-[340px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
-          <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5 dark:border-slate-800">
-            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              粘贴 cURL 命令（Bash / CMD）
-            </span>
+        <div className="flex min-h-[420px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
+          <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2 dark:border-slate-800">
+            <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">cURL</span>
             <button
               type="button"
-              onClick={() => {
-                setCurlInput('');
-                setProxyResp(null);
-              }}
+              onClick={() => setCurlInput('')}
               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-slate-500 transition hover:bg-rose-50 hover:text-rose-600 dark:text-slate-400"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -247,23 +181,22 @@ export function CurlToPythonTool({
             className="font-mono min-h-0 flex-1 resize-none bg-transparent p-4 text-[13px] leading-6 text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
           {parsedResult.ok && parsedResult.data.warnings.length > 0 && (
-            <div className="border-t border-amber-200/70 bg-amber-50/70 px-4 py-2 text-[11px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
-              提示：{parsedResult.data.warnings.join('；')}
+            <div className="border-t border-amber-200/70 bg-amber-50/70 px-4 py-1.5 text-[11px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300">
+              {parsedResult.data.warnings.join('；')}
             </div>
           )}
         </div>
 
-        {/* Right: Generated Python */}
-        <div className="flex min-h-[340px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
+        {/* Right: Formatted & Highlighted Python */}
+        <div className="flex min-h-[420px] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 dark:border-slate-800">
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex items-center gap-1">
               {TARGET_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
                   onClick={() => setTarget(opt.id)}
-                  title={opt.desc}
-                  className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                     target === opt.id
                       ? 'bg-indigo-600 text-white shadow-2xs'
                       : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -274,27 +207,39 @@ export function CurlToPythonTool({
               ))}
             </div>
 
-            <div className="flex items-center gap-2">
-              {(target === 'requests' || target === 'httpx') && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="flex cursor-pointer items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={isAsync}
+                  onChange={(e) => setIsAsync(e.target.checked)}
+                  className="rounded border-slate-300 accent-indigo-600"
+                />
+                协程
+              </label>
+
+              {!(target === 'curl_cffi' && isAsync) && (
                 <label className="flex cursor-pointer items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
                   <input
                     type="checkbox"
                     checked={useSession}
                     onChange={(e) => setUseSession(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600"
+                    className="rounded border-slate-300 accent-indigo-600"
                   />
                   Session
                 </label>
               )}
+
               <label className="flex cursor-pointer items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
                 <input
                   type="checkbox"
                   checked={includePrint}
                   onChange={(e) => setIncludePrint(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600"
+                  className="rounded border-slate-300 accent-indigo-600"
                 />
                 Print
               </label>
+
               <button
                 type="button"
                 disabled={!pythonCode}
@@ -309,103 +254,18 @@ export function CurlToPythonTool({
                 disabled={!pythonCode}
                 onClick={handleDownload}
                 className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
-                title="下载 .py 文件"
+                title={`下载 ${funcName}.py`}
               >
                 <Download className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
 
-          <pre className="font-mono min-h-0 flex-1 overflow-auto bg-slate-950/[0.02] p-4 text-[13px] leading-6 text-slate-800 dark:bg-slate-950/50 dark:text-emerald-200/95">
-            {pythonCode || '# 在左侧粘贴 cURL 命令，将实时生成可运行的 Python 代码'}
-          </pre>
+          <div className="min-h-0 flex-1 overflow-auto bg-slate-950/[0.015] dark:bg-slate-950/50">
+            <PythonCodeBlock code={pythonCode} />
+          </div>
         </div>
       </div>
-
-      {/* Live Proxy Response Panel */}
-      {proxyResp && (
-        <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900/90">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5 dark:border-slate-800">
-            <div className="flex items-center gap-2.5 text-xs">
-              {proxyResp.ok ? (
-                <>
-                  <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-                  <span
-                    className={`rounded-md px-2 py-0.5 font-mono font-bold ${
-                      (proxyResp.status ?? 0) < 300
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                        : (proxyResp.status ?? 0) < 400
-                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                          : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                    }`}
-                  >
-                    HTTP {proxyResp.status} {proxyResp.statusText}
-                  </span>
-                  <span className="font-mono text-slate-500">{proxyResp.elapsedMs} ms</span>
-                  <span className="font-mono text-slate-500">
-                    {((proxyResp.sizeBytes ?? 0) / 1024).toFixed(2)} KB
-                  </span>
-                </>
-              ) : (
-                <>
-                  <AlertCircle className="h-4 w-4 text-rose-500" />
-                  <span className="font-semibold text-rose-600 dark:text-rose-400">
-                    请求失败：{proxyResp.error}
-                  </span>
-                </>
-              )}
-            </div>
-
-            {proxyResp.ok && (
-              <div className="flex items-center gap-2">
-                <div className="flex rounded-lg bg-slate-100 p-0.5 text-xs dark:bg-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setRespTab('body')}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      respTab === 'body'
-                        ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    Body
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRespTab('headers')}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      respTab === 'headers'
-                        ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-700 dark:text-white'
-                        : 'text-slate-500'
-                    }`}
-                  >
-                    Headers ({Object.keys(proxyResp.headers || {}).length})
-                  </button>
-                </div>
-
-                {proxyResp.body && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigateTool('json-formatter', proxyResp.body)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-600 hover:text-white dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
-                  >
-                    <Braces className="h-3.5 w-3.5" />
-                    发送到 JSON 工具
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          {proxyResp.ok && (
-            <pre className="font-mono max-h-60 overflow-auto p-4 text-xs leading-6 text-slate-700 dark:text-slate-200">
-              {respTab === 'body'
-                ? proxyResp.body || '(空响应体)'
-                : JSON.stringify(proxyResp.headers, null, 2)}
-            </pre>
-          )}
-        </div>
-      )}
     </div>
   );
 }

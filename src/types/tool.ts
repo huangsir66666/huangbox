@@ -1,7 +1,7 @@
 import type { ComponentType } from 'react';
 import type { LucideIcon } from 'lucide-react';
 
-export type ToolCategory = 'dev' | 'network' | 'codec' | 'media' | 'utility';
+export type ToolCategory = 'text' | 'network' | 'codec' | 'media' | 'utility';
 
 export interface ToolHandoff {
   content: string;
@@ -36,9 +36,9 @@ export const CATEGORY_META: Record<
   ToolCategory,
   { label: string; description: string }
 > = {
-  dev: { label: '开发调试', description: '代码、数据结构与接口调试' },
-  network: { label: '网络请求', description: 'HTTP / cURL / 抓包转换' },
-  codec: { label: '编码解码', description: '二维码、加密与格式编解码' },
+  text: { label: '文本转换', description: 'JSON 与文本格式处理' },
+  network: { label: '网络请求', description: 'cURL 转换与接口调试' },
+  codec: { label: '编码解码', description: '二维码与编解码工具' },
   media: { label: '图片媒体', description: '图像处理与多媒体工具' },
-  utility: { label: '效率日常', description: '日常办公与高频效率小工具' },
+  utility: { label: '效率日常', description: '高频效率小工具' },
 };

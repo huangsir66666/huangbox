@@ -1,7 +1,7 @@
 import { jsonrepair } from 'jsonrepair';
 import { jsonToPythonLiteral } from './jsonEngine';
 
-export type PythonTarget = 'requests' | 'httpx' | 'httpx_async' | 'aiohttp' | 'urllib';
+export type PythonTarget = 'requests' | 'curl_cffi';
 
 export interface ParsedCurl {
   url: string;
@@ -22,14 +22,132 @@ export interface ParsedCurl {
   warnings: string[];
 }
 
+export interface HttpHandoffPayload {
+  method: string;
+  url: string;
+  params: Array<{ key: string; value: string; enabled: boolean }>;
+  headers: Array<{ key: string; value: string; enabled: boolean }>;
+  bodyType: 'none' | 'json' | 'form' | 'raw';
+  bodyText: string;
+  formFields: Array<{ key: string; value: string; enabled: boolean }>;
+}
+
 /**
- * Normalizes Windows CMD (`^` continuations / `^"` escapes) and Bash (`\` continuations)
- * then tokenizes shell arguments cleanly.
+ * Extracts a concise, valid Python identifier suffix from a URL
+ * so generated function names look like `req_user_profile`, `req_post`, `req_search`, etc.
  */
+export function buildRequestFuncName(urlStr: string): string {
+  const sanitize = (seg: string) =>
+    seg
+      .toLowerCase()
+      .replace(/\.(json|php|jsp|asp|aspx|html|htm|do|action)$/i, '')
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+
+  const skipWords = new Set(['api', 'apis', 'rest', 'open', 'public', 'web', 'www', 'v1', 'v2', 'v3', 'v4']);
+  const isIdLike = (s: string) =>
+    /^\d+$/.test(s) ||
+    /^[0-9a-f]{16,}$/i.test(s) ||
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
+  try {
+    const u = new URL(urlStr);
+    const rawSegments = u.pathname
+      .split('/')
+      .map((s) => decodeURIComponent(s).trim())
+      .filter(Boolean);
+
+    const meaningful = rawSegments
+      .filter((seg) => !isIdLike(seg))
+      .map(sanitize)
+      .filter((seg) => seg && !skipWords.has(seg));
+
+    let slug = '';
+    if (meaningful.length >= 2) {
+      slug = `${meaningful[meaningful.length - 2]}_${meaningful[meaningful.length - 1]}`;
+    } else if (meaningful.length === 1) {
+      slug = meaningful[0];
+    } else {
+      // Fallback to primary hostname label (e.g. api.github.com -> github)
+      const hostParts = u.hostname
+        .split('.')
+        .map(sanitize)
+        .filter((p) => p && !skipWords.has(p) && p !== 'com' && p !== 'cn' && p !== 'org' && p !== 'net' && p !== 'io');
+      slug = hostParts[hostParts.length - 1] || 'api';
+    }
+
+    slug = slug.replace(/_+/g, '_').replace(/^_+|_+$/g, '').slice(0, 28);
+    if (!slug) return 'req_api';
+    return `req_${slug}`;
+  } catch {
+    return 'req_api';
+  }
+}
+
+export function parsedCurlToHttpPayload(parsed: ParsedCurl): HttpHandoffPayload {
+  const params: Array<{ key: string; value: string; enabled: boolean }> = [];
+  for (const [k, v] of Object.entries(parsed.queryParams)) {
+    if (Array.isArray(v)) {
+      for (const item of v) params.push({ key: k, value: item, enabled: true });
+    } else {
+      params.push({ key: k, value: v, enabled: true });
+    }
+  }
+
+  const headers: Array<{ key: string; value: string; enabled: boolean }> = Object.entries(
+    parsed.headers
+  ).map(([key, value]) => ({ key, value, enabled: true }));
+
+  if (Object.keys(parsed.cookies).length > 0) {
+    headers.push({
+      key: 'Cookie',
+      value: Object.entries(parsed.cookies)
+        .map(([k, v]) => `${k}=${v}`)
+        .join('; '),
+      enabled: true,
+    });
+  }
+
+  if (parsed.auth) {
+    headers.push({
+      key: 'Authorization',
+      value: `Basic ${btoa(`${parsed.auth.user}:${parsed.auth.password}`)}`,
+      enabled: true,
+    });
+  }
+
+  let bodyType: HttpHandoffPayload['bodyType'] = 'none';
+  let bodyText = '';
+  let formFields: Array<{ key: string; value: string; enabled: boolean }> = [];
+
+  if (parsed.bodyJson !== null) {
+    bodyType = 'json';
+    bodyText = JSON.stringify(parsed.bodyJson, null, 2);
+  } else if (parsed.bodyForm !== null) {
+    bodyType = 'form';
+    formFields = Object.entries(parsed.bodyForm).map(([key, value]) => ({
+      key,
+      value,
+      enabled: true,
+    }));
+  } else if (parsed.bodyRaw !== null) {
+    bodyType = 'raw';
+    bodyText = parsed.bodyRaw;
+  }
+
+  return {
+    method: parsed.method,
+    url: parsed.baseUrl,
+    params,
+    headers,
+    bodyType,
+    bodyText,
+    formFields,
+  };
+}
+
 function tokenizeCurlCommand(raw: string): string[] {
   let input = raw.trim();
-
-  // Detect Windows CMD style (Copy as cURL (cmd) uses `^` at line end and `^"` / `^&`)
   const isCmdStyle = /\^\s*\r?\n/.test(input) || /\^"/.test(input);
 
   if (isCmdStyle) {
@@ -44,7 +162,6 @@ function tokenizeCurlCommand(raw: string): string[] {
       .replace(/\^\^/g, '^')
       .replace(/\\"/g, '"');
   } else {
-    // Bash multi-line continuation
     input = input.replace(/\\\r?\n\s*/g, ' ');
   }
 
@@ -67,7 +184,6 @@ function tokenizeCurlCommand(raw: string): string[] {
         continue;
       }
 
-      // ANSI-C quoting $'...'
       if (ch === '$' && input[i + 1] === "'") {
         quote = "'";
         inAnsiQuote = true;
@@ -274,26 +390,22 @@ export function parseCurl(rawCurl: string): { ok: true; data: ParsedCurl } | { o
     ) {
       // recognized no-arg flags
     } else if (token === '-o' || token === '--output' || token === '--resolve') {
-      nextArg(); // skip value
+      nextArg();
     } else if (!token.startsWith('-')) {
-      if (!url) {
-        url = token;
-      }
+      if (!url) url = token;
     } else {
-      warnings.push(`已忽略未映射参数: ${token}`);
+      warnings.push(`已忽略参数: ${token}`);
     }
   }
 
   if (!url) {
-    return { ok: false, error: '未在命令中找到有效的请求 URL，请检查 cURL 格式' };
+    return { ok: false, error: '未识别到有效 URL' };
   }
 
   if (!/^https?:\/\//i.test(url)) {
     url = `https://${url}`;
-    warnings.push('URL 未包含协议头，已默认补全为 https://');
   }
 
-  // Parse query params cleanly
   let baseUrl = url;
   const queryParams: Record<string, string | string[]> = {};
   try {
@@ -308,12 +420,11 @@ export function parseCurl(rawCurl: string): { ok: true; data: ParsedCurl } | { o
       }
     });
   } catch {
-    warnings.push('URL 解析存在非标准字符，已保留原始 URL');
+    // keep raw url
   }
 
   const bodyRaw = dataParts.length > 0 ? dataParts.join('&') : null;
 
-  // Determine HTTP method
   let method = explicitMethod;
   if (forceGet) {
     method = 'GET';
@@ -327,7 +438,6 @@ export function parseCurl(rawCurl: string): { ok: true; data: ParsedCurl } | { o
     method = bodyRaw !== null || multipartFields.length > 0 ? 'POST' : 'GET';
   }
 
-  // Try parsing body as JSON or form-urlencoded
   let bodyJson: unknown | null = null;
   let bodyForm: Record<string, string> | null = null;
   const contentType = Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '';
@@ -345,9 +455,8 @@ export function parseCurl(rawCurl: string): { ok: true; data: ParsedCurl } | { o
       } catch {
         try {
           bodyJson = JSON.parse(jsonrepair(trimmedBody));
-          warnings.push('请求体 JSON 存在轻微语法问题，已自动修复并转为 Python dict');
         } catch {
-          // keep as raw
+          // keep raw
         }
       }
     } else if (
@@ -388,39 +497,50 @@ export function parseCurl(rawCurl: string): { ok: true; data: ParsedCurl } | { o
   };
 }
 
+function indentBlock(code: string, spaces: number): string {
+  const pad = ' '.repeat(spaces);
+  return code
+    .split('\n')
+    .map((line) => (line.length > 0 ? `${pad}${line}` : line))
+    .join('\n');
+}
+
 export function generatePythonCode(
   parsed: ParsedCurl,
   target: PythonTarget,
-  options: { useSession?: boolean; includePrint?: boolean } = {}
+  options: { isAsync?: boolean; useSession?: boolean; includePrint?: boolean } = {}
 ): string {
-  const { useSession = false, includePrint = true } = options;
+  const { isAsync = false, useSession = false, includePrint = true } = options;
+  const funcName = buildRequestFuncName(parsed.baseUrl);
 
-  if (target === 'urllib') {
-    return generateUrllibCode(parsed, includePrint);
-  }
-  if (target === 'aiohttp') {
-    return generateAiohttpCode(parsed, includePrint);
-  }
-
-  const isHttpx = target === 'httpx' || target === 'httpx_async';
-  const isAsync = target === 'httpx_async';
-  const lib = isHttpx ? 'httpx' : 'requests';
   const lines: string[] = [];
 
+  // Imports
   if (isAsync) {
     lines.push('import asyncio');
   }
-  lines.push(`import ${lib}`);
-  lines.push('');
-
-  lines.push(`url = ${JSON.stringify(parsed.baseUrl)}`);
-
-  if (Object.keys(parsed.queryParams).length > 0) {
-    lines.push('');
-    lines.push(`params = ${jsonToPythonLiteral(parsed.queryParams)}`);
+  if (target === 'curl_cffi') {
+    if (isAsync) {
+      lines.push('from curl_cffi.requests import AsyncSession');
+    } else {
+      lines.push('from curl_cffi import requests');
+    }
+  } else {
+    lines.push('import requests');
   }
 
-  // Strip Content-Type if we use json= to avoid duplicate/conflicting headers? Keep it for fidelity unless multipart
+  lines.push('');
+  lines.push('');
+  lines.push(`${isAsync ? 'async ' : ''}def ${funcName}():`);
+
+  const bodyLines: string[] = [];
+  bodyLines.push(`url = ${JSON.stringify(parsed.baseUrl)}`);
+
+  if (Object.keys(parsed.queryParams).length > 0) {
+    bodyLines.push('');
+    bodyLines.push(`params = ${jsonToPythonLiteral(parsed.queryParams)}`);
+  }
+
   const cleanHeaders: Record<string, string> = { ...parsed.headers };
   if (parsed.multipartFields.length > 0) {
     for (const k of Object.keys(cleanHeaders)) {
@@ -429,59 +549,59 @@ export function generatePythonCode(
   }
 
   if (Object.keys(cleanHeaders).length > 0) {
-    lines.push('');
-    lines.push(`headers = ${jsonToPythonLiteral(cleanHeaders)}`);
+    bodyLines.push('');
+    bodyLines.push(`headers = ${jsonToPythonLiteral(cleanHeaders)}`);
   }
 
   if (Object.keys(parsed.cookies).length > 0) {
-    lines.push('');
-    lines.push(`cookies = ${jsonToPythonLiteral(parsed.cookies)}`);
+    bodyLines.push('');
+    bodyLines.push(`cookies = ${jsonToPythonLiteral(parsed.cookies)}`);
   }
 
   if (parsed.bodyJson !== null) {
-    lines.push('');
-    lines.push(`json_data = ${jsonToPythonLiteral(parsed.bodyJson)}`);
+    bodyLines.push('');
+    bodyLines.push(`json_data = ${jsonToPythonLiteral(parsed.bodyJson)}`);
   } else if (parsed.bodyForm !== null) {
-    lines.push('');
-    lines.push(`data = ${jsonToPythonLiteral(parsed.bodyForm)}`);
+    bodyLines.push('');
+    bodyLines.push(`data = ${jsonToPythonLiteral(parsed.bodyForm)}`);
   } else if (parsed.bodyRaw !== null) {
-    lines.push('');
-    lines.push(`data = ${JSON.stringify(parsed.bodyRaw)}`);
+    bodyLines.push('');
+    bodyLines.push(`data = ${JSON.stringify(parsed.bodyRaw)}`);
   }
 
   if (parsed.multipartFields.length > 0) {
     const fileItems = parsed.multipartFields.filter((f) => f.isFile);
     const textItems = parsed.multipartFields.filter((f) => !f.isFile);
     if (textItems.length > 0) {
-      lines.push('');
-      const obj = Object.fromEntries(textItems.map((t) => [t.key, t.value]));
-      lines.push(`data = ${jsonToPythonLiteral(obj)}`);
+      bodyLines.push('');
+      bodyLines.push(`data = ${jsonToPythonLiteral(Object.fromEntries(textItems.map((t) => [t.key, t.value])))}`);
     }
     if (fileItems.length > 0) {
-      lines.push('');
-      lines.push('files = {');
+      bodyLines.push('');
+      bodyLines.push('files = {');
       for (const f of fileItems) {
-        lines.push(`    ${JSON.stringify(f.key)}: open(${JSON.stringify(f.value)}, "rb"),`);
+        bodyLines.push(`    ${JSON.stringify(f.key)}: open(${JSON.stringify(f.value)}, "rb"),`);
       }
-      lines.push('}');
+      bodyLines.push('}');
     }
   }
 
   if (parsed.proxy) {
-    lines.push('');
-    if (isHttpx) {
-      lines.push(`proxy = ${JSON.stringify(parsed.proxy)}`);
-    } else {
-      lines.push(`proxies = {"http": ${JSON.stringify(parsed.proxy)}, "https": ${JSON.stringify(parsed.proxy)}}`);
-    }
+    bodyLines.push('');
+    bodyLines.push(`proxies = {"http": ${JSON.stringify(parsed.proxy)}, "https": ${JSON.stringify(parsed.proxy)}}`);
   }
 
   const callArgs: string[] = ['url'];
   if (Object.keys(parsed.queryParams).length > 0) callArgs.push('params=params');
   if (Object.keys(cleanHeaders).length > 0) callArgs.push('headers=headers');
   if (Object.keys(parsed.cookies).length > 0) callArgs.push('cookies=cookies');
-  if (parsed.bodyJson !== null) callArgs.push('json=json_data');
-  else if (parsed.bodyForm !== null || parsed.bodyRaw !== null || parsed.multipartFields.some((f) => !f.isFile)) {
+  if (parsed.bodyJson !== null) {
+    callArgs.push('json=json_data');
+  } else if (
+    parsed.bodyForm !== null ||
+    parsed.bodyRaw !== null ||
+    parsed.multipartFields.some((f) => !f.isFile)
+  ) {
     callArgs.push('data=data');
   }
   if (parsed.multipartFields.some((f) => f.isFile)) callArgs.push('files=files');
@@ -489,205 +609,119 @@ export function generatePythonCode(
     callArgs.push(`auth=(${JSON.stringify(parsed.auth.user)}, ${JSON.stringify(parsed.auth.password)})`);
   }
   if (parsed.timeout) callArgs.push(`timeout=${parsed.timeout}`);
-  if (!isHttpx) {
-    if (parsed.insecure) callArgs.push('verify=False');
-    if (parsed.proxy) callArgs.push('proxies=proxies');
-    if (parsed.followRedirects) callArgs.push('allow_redirects=True');
+  if (parsed.insecure) callArgs.push('verify=False');
+  if (parsed.proxy) callArgs.push('proxies=proxies');
+  if (parsed.followRedirects) callArgs.push('allow_redirects=True');
+  if (target === 'curl_cffi' && !isAsync) {
+    callArgs.push('impersonate="chrome"');
   }
 
   const methodLower = parsed.method.toLowerCase();
   const knownMethods = ['get', 'post', 'put', 'patch', 'delete', 'head', 'options'];
   const isStandardMethod = knownMethods.includes(methodLower);
 
-  lines.push('');
+  bodyLines.push('');
 
-  if (isAsync) {
-    const clientOpts: string[] = [];
-    if (parsed.insecure) clientOpts.push('verify=False');
-    if (parsed.proxy) clientOpts.push('proxy=proxy');
-    if (parsed.followRedirects) clientOpts.push('follow_redirects=True');
-    lines.push('async def main():');
-    lines.push(`    async with httpx.AsyncClient(${clientOpts.join(', ')}) as client:`);
+  if (target === 'curl_cffi' && isAsync) {
+    bodyLines.push('async with AsyncSession(impersonate="chrome") as session:');
     const callPrefix = isStandardMethod
-      ? `await client.${methodLower}(`
-      : `await client.request(${JSON.stringify(parsed.method)}, `;
-    lines.push(`        response = ${callPrefix}`);
+      ? `await session.${methodLower}(`
+      : `await session.request(${JSON.stringify(parsed.method)}, `;
+    bodyLines.push(`    response = ${callPrefix}`);
     for (const arg of callArgs) {
-      lines.push(`            ${arg},`);
+      bodyLines.push(`        ${arg},`);
     }
-    lines.push('        )');
-    if (includePrint) {
-      lines.push('        print(response.status_code)');
-      lines.push('        print(response.text)');
+    bodyLines.push('    )');
+    bodyLines.push('    return response');
+  } else if (target === 'requests' && isAsync) {
+    const fnRef = isStandardMethod
+      ? useSession
+        ? `session.${methodLower}`
+        : `requests.${methodLower}`
+      : useSession
+        ? 'session.request'
+        : 'requests.request';
+    if (useSession) {
+      bodyLines.push('with requests.Session() as session:');
+      const innerArgs = isStandardMethod ? callArgs : [JSON.stringify(parsed.method), ...callArgs];
+      bodyLines.push(`    response = await asyncio.to_thread(`);
+      bodyLines.push(`        ${fnRef},`);
+      for (const arg of innerArgs) {
+        bodyLines.push(`        ${arg},`);
+      }
+      bodyLines.push('    )');
+      bodyLines.push('    return response');
+    } else {
+      const innerArgs = isStandardMethod ? callArgs : [JSON.stringify(parsed.method), ...callArgs];
+      bodyLines.push('response = await asyncio.to_thread(');
+      bodyLines.push(`    ${fnRef},`);
+      for (const arg of innerArgs) {
+        bodyLines.push(`    ${arg},`);
+      }
+      bodyLines.push(')');
+      bodyLines.push('return response');
     }
-    lines.push('');
-    lines.push('asyncio.run(main())');
-  } else if (isHttpx) {
-    const clientOpts: string[] = [];
-    if (parsed.insecure) clientOpts.push('verify=False');
-    if (parsed.proxy) clientOpts.push('proxy=proxy');
-    if (parsed.followRedirects) clientOpts.push('follow_redirects=True');
-
-    if (useSession || clientOpts.length > 0) {
-      lines.push(`with httpx.Client(${clientOpts.join(', ')}) as client:`);
+  } else {
+    // Sync (requests or curl_cffi)
+    if (useSession) {
+      bodyLines.push('with requests.Session() as session:');
       const callPrefix = isStandardMethod
-        ? `client.${methodLower}(`
-        : `client.request(${JSON.stringify(parsed.method)}, `;
-      lines.push(`    response = ${callPrefix}`);
+        ? `session.${methodLower}(`
+        : `session.request(${JSON.stringify(parsed.method)}, `;
+      bodyLines.push(`    response = ${callPrefix}`);
       for (const arg of callArgs) {
-        lines.push(`        ${arg},`);
+        bodyLines.push(`        ${arg},`);
       }
-      lines.push('    )');
-      if (includePrint) {
-        lines.push('    print(response.status_code)');
-        lines.push('    print(response.text)');
-      }
+      bodyLines.push('    )');
+      bodyLines.push('    return response');
     } else {
       const callPrefix = isStandardMethod
-        ? `httpx.${methodLower}(`
-        : `httpx.request(${JSON.stringify(parsed.method)}, `;
-      lines.push(`response = ${callPrefix}`);
+        ? `requests.${methodLower}(`
+        : `requests.request(${JSON.stringify(parsed.method)}, `;
+      bodyLines.push(`response = ${callPrefix}`);
       for (const arg of callArgs) {
-        lines.push(`    ${arg},`);
+        bodyLines.push(`    ${arg},`);
       }
-      lines.push(')');
-      if (includePrint) {
-        lines.push('');
-        lines.push('print(response.status_code)');
-        lines.push('print(response.text)');
-      }
-    }
-  } else {
-    // requests
-    const caller = useSession ? 'session' : 'requests';
-    if (useSession) {
-      lines.push('session = requests.Session()');
-    }
-    const callPrefix = isStandardMethod
-      ? `${caller}.${methodLower}(`
-      : `${caller}.request(${JSON.stringify(parsed.method)}, `;
-    lines.push(`response = ${callPrefix}`);
-    for (const arg of callArgs) {
-      lines.push(`    ${arg},`);
-    }
-    lines.push(')');
-    if (includePrint) {
-      lines.push('');
-      lines.push('print(response.status_code)');
-      lines.push('print(response.text)');
+      bodyLines.push(')');
+      bodyLines.push('return response');
     }
   }
 
-  return lines.join('\n');
-}
+  lines.push(indentBlock(bodyLines.join('\n'), 4));
 
-function generateAiohttpCode(parsed: ParsedCurl, includePrint: boolean): string {
-  const lines: string[] = ['import asyncio', 'import aiohttp', ''];
-  lines.push(`url = ${JSON.stringify(parsed.baseUrl)}`);
-  if (Object.keys(parsed.queryParams).length > 0) {
-    lines.push(`params = ${jsonToPythonLiteral(parsed.queryParams)}`);
-  }
-  if (Object.keys(parsed.headers).length > 0) {
-    lines.push(`headers = ${jsonToPythonLiteral(parsed.headers)}`);
-  }
-  if (Object.keys(parsed.cookies).length > 0) {
-    lines.push(`cookies = ${jsonToPythonLiteral(parsed.cookies)}`);
-  }
-  if (parsed.bodyJson !== null) {
-    lines.push(`json_data = ${jsonToPythonLiteral(parsed.bodyJson)}`);
-  } else if (parsed.bodyForm !== null) {
-    lines.push(`data = ${jsonToPythonLiteral(parsed.bodyForm)}`);
-  } else if (parsed.bodyRaw !== null) {
-    lines.push(`data = ${JSON.stringify(parsed.bodyRaw)}`);
-  }
-
-  const args: string[] = [JSON.stringify(parsed.method), 'url'];
-  if (Object.keys(parsed.queryParams).length > 0) args.push('params=params');
-  if (Object.keys(parsed.headers).length > 0) args.push('headers=headers');
-  if (Object.keys(parsed.cookies).length > 0) args.push('cookies=cookies');
-  if (parsed.bodyJson !== null) args.push('json=json_data');
-  else if (parsed.bodyForm !== null || parsed.bodyRaw !== null) args.push('data=data');
-  if (parsed.insecure) args.push('ssl=False');
-  if (parsed.proxy) args.push(`proxy=${JSON.stringify(parsed.proxy)}`);
-
-  lines.push('');
-  lines.push('async def main():');
-  lines.push('    async with aiohttp.ClientSession() as session:');
-  lines.push('        async with session.request(');
-  for (const arg of args) {
-    lines.push(`            ${arg},`);
-  }
-  lines.push('        ) as response:');
   if (includePrint) {
-    lines.push('            print(response.status)');
-    lines.push('            print(await response.text())');
-  } else {
-    lines.push('            return await response.text()');
-  }
-  lines.push('');
-  lines.push('asyncio.run(main())');
-  return lines.join('\n');
-}
-
-function generateUrllibCode(parsed: ParsedCurl, includePrint: boolean): string {
-  const lines: string[] = ['import json', 'import urllib.request', 'import urllib.parse', ''];
-  lines.push(`url = ${JSON.stringify(parsed.url)}`);
-
-  const allHeaders = { ...parsed.headers };
-  if (Object.keys(parsed.cookies).length > 0) {
-    allHeaders['Cookie'] = Object.entries(parsed.cookies)
-      .map(([k, v]) => `${k}=${v}`)
-      .join('; ');
+    lines.push('');
+    lines.push('');
+    lines.push('if __name__ == "__main__":');
+    if (isAsync) {
+      lines.push(`    resp = asyncio.run(${funcName}())`);
+    } else {
+      lines.push(`    resp = ${funcName}()`);
+    }
+    lines.push('    print(resp.status_code)');
+    lines.push('    print(resp.text)');
   }
 
-  if (Object.keys(allHeaders).length > 0) {
-    lines.push(`headers = ${jsonToPythonLiteral(allHeaders)}`);
-  } else {
-    lines.push('headers = {}');
-  }
-
-  if (parsed.bodyJson !== null) {
-    lines.push(`payload = json.dumps(${jsonToPythonLiteral(parsed.bodyJson)}).encode("utf-8")`);
-  } else if (parsed.bodyForm !== null) {
-    lines.push(`payload = urllib.parse.urlencode(${jsonToPythonLiteral(parsed.bodyForm)}).encode("utf-8")`);
-  } else if (parsed.bodyRaw !== null) {
-    lines.push(`payload = ${JSON.stringify(parsed.bodyRaw)}.encode("utf-8")`);
-  } else {
-    lines.push('payload = None');
-  }
-
-  lines.push('');
-  lines.push(`req = urllib.request.Request(url, data=payload, headers=headers, method=${JSON.stringify(parsed.method)})`);
-  lines.push('with urllib.request.urlopen(req) as resp:');
-  if (includePrint) {
-    lines.push('    print(resp.status)');
-    lines.push('    print(resp.read().decode("utf-8"))');
-  } else {
-    lines.push('    body = resp.read().decode("utf-8")');
-  }
   return lines.join('\n');
 }
 
 export const CURL_SAMPLES: Array<{ label: string; command: string }> = [
   {
-    label: 'POST JSON (带鉴权 & Cookie)',
+    label: 'POST JSON',
     command: `curl -X POST 'https://httpbin.org/post?env=prod&lang=zh' \\
   -H 'Content-Type: application/json' \\
   -H 'Authorization: Bearer hb_demo_token_2026' \\
-  -H 'User-Agent: HuangBox/1.0' \\
   -b 'session_id=abc123; theme=dark' \\
-  --data-raw '{"project":"huangbox","tools":["json","curl","qr"],"active":true}'`,
+  --data-raw '{"project":"huangbox","active":true}'`,
   },
   {
-    label: 'GET 公开测试接口',
-    command: `curl 'https://httpbin.org/get?tool=huangbox&mode=fast' \\
-  -H 'Accept: application/json' \\
-  -H 'X-Custom-Header: HelloHuangBox'`,
+    label: 'GET 请求',
+    command: `curl 'https://api.github.com/repos/huangsir66666/huangbox' \\
+  -H 'Accept: application/vnd.github+json'`,
   },
   {
-    label: 'Windows CMD 格式',
-    command: `curl ^"https://httpbin.org/anything^" ^
-  -H ^"accept: application/json^" ^
+    label: 'Windows CMD',
+    command: `curl ^"https://httpbin.org/anything/user/profile^" ^
   -H ^"content-type: application/x-www-form-urlencoded^" ^
   --data-raw ^"username=huang&role=admin^"`,
   },
