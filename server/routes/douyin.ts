@@ -348,8 +348,8 @@ async function resolveDouyin(inputText: string): Promise<DouyinParseResult> {
     author.avatar?.url_list
   );
   const cover = firstUrl(
-    video.cover?.url_list,
     video.origin_cover?.url_list,
+    video.cover?.url_list,
     video.dynamic_cover?.url_list,
     imagesRaw[0]?.url_list
   );

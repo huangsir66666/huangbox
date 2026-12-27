@@ -16,11 +16,13 @@ interface SidebarProps {
   activeToolId: string | null;
   favorites: string[];
   collapsed: boolean;
+  mobileOpen: boolean;
   darkMode: boolean;
   serverOnline: boolean;
   onSelectTool: (id: string | null) => void;
   onToggleFavorite: (id: string) => void;
   onToggleCollapse: () => void;
+  onCloseMobile: () => void;
   onToggleDark: () => void;
   onOpenPalette: () => void;
 }
@@ -30,11 +32,13 @@ export function Sidebar({
   activeToolId,
   favorites,
   collapsed,
+  mobileOpen,
   darkMode,
   serverOnline,
   onSelectTool,
   onToggleFavorite,
   onToggleCollapse,
+  onCloseMobile,
   onToggleDark,
   onOpenPalette,
 }: SidebarProps) {
@@ -56,11 +60,14 @@ export function Sidebar({
     return acc;
   }, {});
 
+  // On mobile drawer mode, always render full labels inside the 256px slide-over drawer
+  const effectiveCollapsed = mobileOpen ? false : collapsed;
+
   return (
     <aside
-      className={`flex h-screen shrink-0 flex-col border-r border-slate-200/90 bg-white/90 backdrop-blur-md transition-all duration-200 dark:border-slate-800/90 dark:bg-[#0d1320]/95 ${
-        collapsed ? 'w-[72px]' : 'w-64'
-      }`}
+      className={`fixed inset-y-0 left-0 z-50 flex h-dvh shrink-0 flex-col border-r border-slate-200/90 bg-white/95 backdrop-blur-md transition-all duration-200 dark:border-slate-800/90 dark:bg-[#0d1320]/95 md:static md:z-auto md:translate-x-0 md:shadow-none ${
+        mobileOpen ? 'w-64 translate-x-0 shadow-2xl' : 'w-64 -translate-x-full pointer-events-none md:pointer-events-auto'
+      } ${collapsed ? 'md:w-[72px]' : 'md:w-64'}`}
     >
       {/* Brand header */}
       <div className="flex h-16 items-center justify-between border-b border-slate-200/70 px-3.5 dark:border-slate-800/80">
@@ -73,17 +80,20 @@ export function Sidebar({
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 via-violet-600 to-cyan-500 text-white shadow-md shadow-indigo-500/25">
             <Sparkles className="h-4.5 w-4.5" />
           </div>
-          {!collapsed && (
+          {!effectiveCollapsed && (
             <span className="truncate text-base font-bold tracking-tight text-slate-900 dark:text-white">
               HuangBox
             </span>
           )}
         </button>
 
-        {!collapsed && (
+        {!effectiveCollapsed && (
           <button
             type="button"
-            onClick={onToggleCollapse}
+            onClick={() => {
+              if (mobileOpen) onCloseMobile();
+              else onToggleCollapse();
+            }}
             className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
             title="收起侧边栏"
           >
@@ -94,7 +104,7 @@ export function Sidebar({
 
       {/* Quick search button */}
       <div className="p-3">
-        {collapsed ? (
+        {effectiveCollapsed ? (
           <button
             type="button"
             onClick={onOpenPalette}
@@ -129,16 +139,16 @@ export function Sidebar({
             activeToolId === null
               ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-500/30'
               : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800/70'
-          } ${collapsed ? 'justify-center px-0' : ''}`}
+          } ${effectiveCollapsed ? 'justify-center px-0' : ''}`}
           title="工作台首页"
         >
           <Home className="h-4 w-4 shrink-0" />
-          {!collapsed && <span>工作台总览</span>}
+          {!effectiveCollapsed && <span>工作台总览</span>}
         </button>
 
         {favoriteTools.length > 0 && (
           <div>
-            {!collapsed && (
+            {!effectiveCollapsed && (
               <div className="mb-1.5 flex items-center gap-1.5 px-3 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
                 <Star className="h-3 w-3 text-amber-400" />
                 常用收藏
@@ -150,7 +160,7 @@ export function Sidebar({
                   key={`fav-${tool.id}`}
                   tool={tool}
                   active={activeToolId === tool.id}
-                  collapsed={collapsed}
+                  collapsed={effectiveCollapsed}
                   isFav
                   onSelect={() => onSelectTool(tool.id)}
                   onToggleFav={() => onToggleFavorite(tool.id)}
@@ -162,7 +172,7 @@ export function Sidebar({
 
         {(Object.entries(grouped) as Array<[ToolCategory, ToolDefinition[]]>).map(([cat, list]) => (
           <div key={cat}>
-            {!collapsed && (
+            {!effectiveCollapsed && (
               <div className="mb-1.5 px-3 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
                 {CATEGORY_META[cat].label}
               </div>
@@ -175,12 +185,12 @@ export function Sidebar({
                     <NavToolItem
                       tool={tool}
                       active={activeToolId === tool.id}
-                      collapsed={collapsed}
+                      collapsed={effectiveCollapsed}
                       isFav={favorites.includes(tool.id)}
                       onSelect={() => onSelectTool(tool.id)}
                       onToggleFav={() => onToggleFavorite(tool.id)}
                     />
-                    {subTools.length > 0 && !collapsed && (
+                    {subTools.length > 0 && !effectiveCollapsed && (
                       <div className="ml-5 space-y-0.5 border-l border-slate-200/90 pl-2.5 dark:border-slate-800">
                         {subTools.map((sub) => {
                           const SubIcon = sub.icon;
@@ -213,7 +223,7 @@ export function Sidebar({
 
       {/* Footer status & theme */}
       <div className="border-t border-slate-200/80 p-3 dark:border-slate-800/80">
-        {collapsed ? (
+        {effectiveCollapsed ? (
           <div className="flex flex-col items-center gap-2">
             <span
               className={`h-2.5 w-2.5 rounded-full ${

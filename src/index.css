@@ -7,6 +7,21 @@
     --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", "Consolas", monospace;
   }
 
+  html,
+  body {
+    touch-action: manipulation;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+  }
+
+  button,
+  a,
+  input,
+  textarea,
+  select {
+    touch-action: manipulation;
+  }
+
   body {
     font-family: var(--font-sans);
     @apply bg-slate-50 text-slate-900 dark:bg-[#090d16] dark:text-slate-100;

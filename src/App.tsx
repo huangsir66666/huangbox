@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Menu } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { CommandPalette } from './components/CommandPalette';
 import { HomeOverview } from './components/HomeOverview';
@@ -13,6 +14,7 @@ const THEME_KEY = 'huangbox:theme';
 export default function App() {
   const [activeToolId, setActiveToolId] = useLocalStorageState<string | null>('huangbox:activeToolId', null);
   const [sidebarCollapsed, setSidebarCollapsed] = useLocalStorageState<boolean>('huangbox:sidebarCollapsed', false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [serverOnline, setServerOnline] = useState(false);
   const [handoff, setHandoff] = useState<ToolHandoff | null>(null);
@@ -58,7 +60,7 @@ export default function App() {
     };
   }, []);
 
-  // Global Ctrl+K shortcut
+  // Global Ctrl+K shortcut & prevent iOS pinch/double-tap zoom
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -66,8 +68,29 @@ export default function App() {
         setPaletteOpen((open) => !open);
       }
     };
+    const preventGesture = (e: Event) => {
+      e.preventDefault();
+    };
+    let lastTouchEnd = 0;
+    const onTouchEnd = (e: TouchEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastTouchEnd <= 300) {
+        e.preventDefault();
+      }
+      lastTouchEnd = now;
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    document.addEventListener('gesturestart', preventGesture, { passive: false });
+    document.addEventListener('touchend', onTouchEnd, { passive: false });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('gesturestart', preventGesture);
+      document.removeEventListener('touchend', onTouchEnd);
+    };
   }, []);
 
   const notify = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
@@ -98,22 +121,51 @@ export default function App() {
   const ActiveComponent = activeTool?.component;
 
   return (
-    <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#090d16] dark:text-slate-100">
+    <div className="relative flex h-dvh overflow-hidden bg-slate-50 text-slate-900 dark:bg-[#090d16] dark:text-slate-100">
+      {/* Mobile top-left floating launcher icon (shown when mobile drawer is closed) */}
+      {!mobileDrawerOpen && (
+        <button
+          type="button"
+          onClick={() => setMobileDrawerOpen(true)}
+          aria-label="打开工具导航"
+          title="打开工具导航"
+          className="fixed top-3 left-3 z-40 flex h-9 w-9 items-center justify-center rounded-xl border border-slate-200/90 bg-white/90 text-slate-700 shadow-md shadow-slate-900/5 backdrop-blur-md transition active:scale-95 dark:border-slate-700/90 dark:bg-slate-900/90 dark:text-slate-200 md:hidden"
+        >
+          <Menu className="h-4.5 w-4.5" />
+        </button>
+      )}
+
+      {/* Mobile drawer backdrop */}
+      {mobileDrawerOpen && (
+        <div
+          onClick={() => setMobileDrawerOpen(false)}
+          className="fixed inset-0 z-40 bg-slate-950/45 backdrop-blur-[1px] md:hidden"
+        />
+      )}
+
       <Sidebar
         tools={TOOLS_REGISTRY}
         activeToolId={activeToolId}
         favorites={favorites}
         collapsed={sidebarCollapsed}
+        mobileOpen={mobileDrawerOpen}
         darkMode={darkMode}
         serverOnline={serverOnline}
-        onSelectTool={(id) => setActiveToolId(id)}
+        onSelectTool={(id) => {
+          setActiveToolId(id);
+          setMobileDrawerOpen(false);
+        }}
         onToggleFavorite={toggleFavorite}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onCloseMobile={() => setMobileDrawerOpen(false)}
         onToggleDark={() => setDarkMode((d) => !d)}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPalette={() => {
+          setMobileDrawerOpen(false);
+          setPaletteOpen(true);
+        }}
       />
 
-      <main className="studio-grid min-w-0 flex-1 overflow-y-auto">
+      <main className="studio-grid min-w-0 flex-1 overflow-y-auto pt-11 md:pt-0">
         {ActiveComponent ? (
           <ActiveComponent
             handoff={handoff}

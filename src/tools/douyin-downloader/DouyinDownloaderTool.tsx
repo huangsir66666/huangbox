@@ -15,6 +15,9 @@ import {
   Bookmark,
   Share2,
   Image as ImageIcon,
+  FileText,
+  Type,
+  X,
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLocalStorageState } from '../../hooks/useLocalStorageState';
@@ -82,6 +85,41 @@ function buildStreamUrl(resultId: string, itemId: string, download = false): str
   return `/api/douyin/stream?${params.toString()}`;
 }
 
+async function copyTextSafe(value: string): Promise<boolean> {
+  if (!value) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback for non-HTTPS (HTTP IP) contexts on mobile/desktop browsers
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+interface PreviewModalItem {
+  src: string;
+  itemId: string;
+  rawUrl: string;
+  title: string;
+}
+
 export function DouyinDownloaderTool({
   handoff,
   onConsumeHandoff,
@@ -95,7 +133,7 @@ export function DouyinDownloaderTool({
   const [playingId, setPlayingId] = useState<string | null>(cachedPlayingId);
   const [playError, setPlayError] = useState('');
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [previewItem, setPreviewItem] = useState<PreviewModalItem | null>(null);
 
   useEffect(() => {
     cachedResult = result;
@@ -183,14 +221,10 @@ export function DouyinDownloaderTool({
     }
   };
 
-  const handleCopyUrl = async (url: string) => {
-    if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
-      onNotify('已复制直链', 'success');
-    } catch {
-      onNotify('复制失败', 'error');
-    }
+  const handleCopyText = async (value: string, label: string) => {
+    if (!value) return;
+    const ok = await copyTextSafe(value);
+    onNotify(ok ? `已复制${label}` : '复制失败', ok ? 'success' : 'error');
   };
 
   const playingItem =
@@ -336,10 +370,60 @@ export function DouyinDownloaderTool({
             </div>
 
             {descRest && (
-              <p className="px-5 pb-4 text-xs leading-relaxed whitespace-pre-wrap break-words text-slate-500 dark:text-slate-400">
+              <p className="px-4 pb-3 text-xs leading-relaxed whitespace-pre-wrap break-words text-slate-500 dark:text-slate-400 sm:px-5">
                 {descRest}
               </p>
             )}
+
+            {/* Quick Copy Title / Description & Cover Actions */}
+            <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 bg-slate-50/60 px-4 py-2.5 dark:border-slate-800/80 dark:bg-slate-950/30 sm:px-5">
+              <button
+                type="button"
+                onClick={() => void handleCopyText(result.title || '', '标题')}
+                disabled={!result.title}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-rose-300 hover:text-rose-600 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-rose-500/50 dark:hover:text-rose-300"
+              >
+                <Type className="h-3.5 w-3.5 text-rose-500" />
+                复制标题
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(result.description || result.title || '', '说明')}
+                disabled={!result.description && !result.title}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-rose-300 hover:text-rose-600 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-rose-500/50 dark:hover:text-rose-300"
+              >
+                <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                复制说明
+              </button>
+              {result.cover && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewItem({
+                        src: buildStreamUrl(result.resultId, '__cover__', false),
+                        itemId: '__cover__',
+                        rawUrl: result.cover!,
+                        title: '作品封面',
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-rose-300 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-rose-500/50 dark:hover:text-rose-300"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-emerald-500" />
+                    查看封面
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(downloadingIds['__cover__'])}
+                    onClick={() => handleDownloadOne('__cover__')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-rose-300 hover:text-rose-600 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-rose-500/50 dark:hover:text-rose-300"
+                  >
+                    <Download className="h-3.5 w-3.5 text-amber-500" />
+                    {downloadingIds['__cover__'] ? '已触发' : '下载封面'}
+                  </button>
+                </>
+              )}
+            </div>
 
             {/* Embedded Video Player */}
             {playingItem && (
@@ -426,7 +510,7 @@ export function DouyinDownloaderTool({
 
                         <button
                           type="button"
-                          onClick={() => void handleCopyUrl(q.url)}
+                          onClick={() => void handleCopyText(q.url, '直链')}
                           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
                         >
                           <Copy className="h-3.5 w-3.5" />
@@ -477,7 +561,14 @@ export function DouyinDownloaderTool({
                       >
                         <button
                           type="button"
-                          onClick={() => setPreviewImage(proxySrc)}
+                          onClick={() =>
+                            setPreviewItem({
+                              src: proxySrc,
+                              itemId: img.id,
+                              rawUrl: img.url,
+                              title: img.label,
+                            })
+                          }
                           className="block aspect-square w-full overflow-hidden bg-slate-100 dark:bg-slate-900"
                         >
                           <img
@@ -495,7 +586,7 @@ export function DouyinDownloaderTool({
                             <button
                               type="button"
                               title="复制图片直链"
-                              onClick={() => void handleCopyUrl(img.url)}
+                              onClick={() => void handleCopyText(img.url, '图片直链')}
                               className="rounded p-1 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                             >
                               <Copy className="h-3.5 w-3.5" />
@@ -520,17 +611,48 @@ export function DouyinDownloaderTool({
         )}
       </div>
 
-      {/* Lightbox Image Preview */}
-      {previewImage && (
+      {/* Lightbox Image / Cover Preview */}
+      {previewItem && (
         <div
-          onClick={() => setPreviewImage(null)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-6 backdrop-blur-xs"
+          onClick={() => setPreviewItem(null)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-slate-950/85 p-5 backdrop-blur-xs"
         >
-          <img
-            src={previewImage}
-            alt="预览"
-            className="max-h-[90vh] max-w-[90vw] rounded-xl object-contain shadow-2xl"
-          />
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[92dvh] max-w-[94vw] flex-col items-center gap-3"
+          >
+            <img
+              src={previewItem.src}
+              alt={previewItem.title}
+              className="max-h-[76dvh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+            />
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleDownloadOne(previewItem.itemId)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500"
+              >
+                <Download className="h-3.5 w-3.5" />
+                下载{previewItem.title}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyText(previewItem.rawUrl, '封面直链')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                复制直链
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewItem(null)}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+              >
+                <X className="h-3.5 w-3.5" />
+                关闭
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
