@@ -65,6 +65,14 @@ export interface UnresolvedParam {
   hint: string;
 }
 
+export interface PollingMeta {
+  count: number;
+  intervalSec: number;
+  statusJsonPath?: string;
+  doneValue?: string | number | boolean;
+  pendingValues?: Array<string | number | boolean>;
+}
+
 export interface FlowStep {
   stepNumber: number;
   entry: HarEntryNode;
@@ -72,6 +80,7 @@ export interface FlowStep {
   incoming: ParamTransfer[];
   outgoing: Array<ParamTransfer & { toStepNumber: number }>;
   unresolved: UnresolvedParam[];
+  polling?: PollingMeta;
 }
 
 export interface FlowAnalysisResult {
@@ -775,6 +784,20 @@ function guessUnresolvedHint(param: ExtractedParam): string {
   return '未找到上游来源（固定参数或用户输入）';
 }
 
+function entryInputsContainValue(entry: HarEntryNode, value: string): boolean {
+  if (!value || value.length < 4) return false;
+  const lowerVal = value.toLowerCase();
+  for (const inp of entry.inputs) {
+    if (inp.value === value || (value.length >= 12 && inp.value.toLowerCase() === lowerVal)) {
+      return true;
+    }
+    if (inp.matchCandidates.some((c) => c === value || (value.length >= 12 && c.toLowerCase() === lowerVal))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function findProducerForParam(
   entries: HarEntryNode[],
   currentIndex: number,
@@ -842,7 +865,14 @@ function findProducerForParam(
         score = 70;
       }
 
-      // Prefer nearer producer when scores tie
+      // If `earlier` received this exact value in its own request inputs, its response is merely echoing it
+      // (e.g. polling `GET /status/{id}` returning `{data:{id}}`). Strongly prefer the true original producer!
+      const isEcho = field.location !== 'set-cookie' && entryInputsContainValue(earlier, field.value);
+      if (isEcho) {
+        score -= 55;
+      }
+
+      // Prefer nearer true producer when scores tie
       if (!bestMatch || score > bestMatch.score) {
         bestMatch = {
           score,
@@ -853,7 +883,7 @@ function findProducerForParam(
           confidence: 'high',
         };
       }
-      if (score >= 115) break;
+      if (!isEcho && score >= 115) break;
     }
 
     if (bestMatch && bestMatch.score >= 115) break;
@@ -892,38 +922,45 @@ function findProducerForParam(
         for (const cand of candidates) {
           if (cand.length < 6) continue;
           if (h.value.includes(cand)) {
-            bestMatch = {
-              score: 75,
-              producerIndex: i,
-              fromLocation: 'header',
-              fromPath: h.name,
-              matchedValue: cand,
-              confidence: 'high',
-            };
+            const isEcho = entryInputsContainValue(earlier, cand);
+            const score = isEcho ? 25 : 75;
+            if (!bestMatch || score > bestMatch.score) {
+              bestMatch = {
+                score,
+                producerIndex: i,
+                fromLocation: 'header',
+                fromPath: h.name,
+                matchedValue: cand,
+                confidence: 'high',
+              };
+            }
             break;
           }
         }
-        if (bestMatch) break;
       }
     }
 
     // 3. Full-body text search across ALL non-binary responses (HTML, JS, JSON, plain text up to 5MB)
-    if (!bestMatch && !earlier.isBinaryAsset && earlier.responseBodyText && earlier.responseBodyText.length <= 5_000_000) {
+    if ((!bestMatch || bestMatch.score < 55) && !earlier.isBinaryAsset && earlier.responseBodyText && earlier.responseBodyText.length <= 5_000_000) {
       for (const cand of candidates) {
         if (cand.length < 6) continue;
         const pos = earlier.responseBodyText.indexOf(cand);
         if (pos !== -1) {
-          const before = earlier.responseBodyText.slice(Math.max(0, pos - 40), pos);
-          const keyHint = before.match(/([A-Za-z0-9_$-]{2,28})\s*[:=]\s*["']?$/);
-          const pathLabel = keyHint ? `response.text (${keyHint[1]})` : 'response.text';
-          bestMatch = {
-            score: 55,
-            producerIndex: i,
-            fromLocation: 'html',
-            fromPath: pathLabel,
-            matchedValue: cand,
-            confidence: 'medium',
-          };
+          const isEcho = entryInputsContainValue(earlier, cand);
+          const score = isEcho ? 15 : 55;
+          if (!bestMatch || score > bestMatch.score) {
+            const before = earlier.responseBodyText.slice(Math.max(0, pos - 40), pos);
+            const keyHint = before.match(/([A-Za-z0-9_$-]{2,28})\s*[:=]\s*["']?$/);
+            const pathLabel = keyHint ? `response.text (${keyHint[1]})` : 'response.text';
+            bestMatch = {
+              score,
+              producerIndex: i,
+              fromLocation: 'html',
+              fromPath: pathLabel,
+              matchedValue: cand,
+              confidence: 'medium',
+            };
+          }
           break;
         }
       }
@@ -940,6 +977,97 @@ function findProducerForParam(
   };
 }
 
+function flattenJsonPrimitives(
+  obj: unknown,
+  prefix = '$',
+  out: Map<string, string | number | boolean | null> = new Map(),
+  depth = 0
+): Map<string, string | number | boolean | null> {
+  if (depth > 5 || obj === undefined) return out;
+  if (obj === null || typeof obj === 'string' || typeof obj === 'number' || typeof obj === 'boolean') {
+    out.set(prefix, obj);
+    return out;
+  }
+  if (Array.isArray(obj)) {
+    return out;
+  }
+  if (typeof obj === 'object') {
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      const nextKey = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? `${prefix}.${k}` : `${prefix}["${k}"]`;
+      flattenJsonPrimitives(v, nextKey, out, depth + 1);
+    }
+  }
+  return out;
+}
+
+function detectPollingTransition(groupEntries: HarEntryNode[]): PollingMeta {
+  const first = groupEntries[0];
+  const prev = groupEntries[groupEntries.length - 2];
+  const last = groupEntries[groupEntries.length - 1];
+
+  let intervalSec = 2;
+  if (last.timestampMs > first.timestampMs && groupEntries.length > 1) {
+    const avg = (last.timestampMs - first.timestampMs) / (groupEntries.length - 1) / 1000;
+    if (Number.isFinite(avg) && avg > 0) {
+      intervalSec = Math.max(1, Math.min(5, Math.round(avg)));
+    }
+  }
+
+  const meta: PollingMeta = {
+    count: groupEntries.length,
+    intervalSec,
+  };
+
+  try {
+    const prevJson = JSON.parse(prev.responseBodyText);
+    const lastJson = JSON.parse(last.responseBodyText);
+    const prevFlat = flattenJsonPrimitives(prevJson);
+    const lastFlat = flattenJsonPrimitives(lastJson);
+
+    const STATUS_NAME_RE = /(?:status|state|done|finished|completed|ready|phase|stage|progress|is_done|is_ready|task_status)$/i;
+    const IGNORE_TIME_RE = /(?:time|timestamp|date|_at$|duration|elapsed|cost|latency|seq|nonce|trace)/i;
+
+    let bestField: { path: string; doneVal: string | number | boolean; pendingVal?: string | number | boolean; score: number } | null = null;
+
+    for (const [path, lastVal] of lastFlat.entries()) {
+      if (lastVal === null) continue;
+      const prevVal = prevFlat.get(path);
+      if (prevVal === lastVal) continue;
+      const leaf = path.replace(/^\$\.?/, '').split('.').pop() || '';
+      if (IGNORE_TIME_RE.test(leaf)) continue;
+
+      let score = 10;
+      if (STATUS_NAME_RE.test(leaf)) score += 100;
+      if (typeof lastVal === 'string' && /^(?:completed|done|success|finished|ok|ready|succeeded)$/i.test(lastVal)) {
+        score += 50;
+      }
+      if (typeof lastVal === 'boolean' && lastVal === true && prevVal === false) {
+        score += 40;
+      }
+      if (!bestField || score > bestField.score) {
+        bestField = {
+          path,
+          doneVal: lastVal,
+          pendingVal: prevVal !== undefined && prevVal !== null ? prevVal : undefined,
+          score,
+        };
+      }
+    }
+
+    if (bestField) {
+      meta.statusJsonPath = bestField.path;
+      meta.doneValue = bestField.doneVal;
+      if (bestField.pendingVal !== undefined) {
+        meta.pendingValues = [bestField.pendingVal];
+      }
+    }
+  } catch {
+    // Non-JSON polling response — still emit generic polling loop
+  }
+
+  return meta;
+}
+
 export function analyzeHarFlow(
   entries: HarEntryNode[],
   targetIndex: number,
@@ -954,11 +1082,9 @@ export function analyzeHarFlow(
   const incomingMap = new Map<number, ParamTransfer[]>();
   const unresolvedMap = new Map<number, UnresolvedParam[]>();
 
-  while (queue.length > 0) {
-    const currIdx = queue.shift()!;
-    const currDepth = depthMap.get(currIdx) ?? 0;
+  const analyzeEntryParams = (currIdx: number, currDepth: number, expandProducers: boolean) => {
     const currEntry = entries[currIdx];
-    if (!currEntry) continue;
+    if (!currEntry) return;
 
     const incoming: ParamTransfer[] = [];
     const unresolved: UnresolvedParam[] = [];
@@ -967,7 +1093,6 @@ export function analyzeHarFlow(
       if (!includeCookies && param.location === 'cookie') continue;
 
       const trivial = isTrivialValue(param.value, param.location);
-      // Even for short/trivial values like "Domain-Id: 11", try exact normalized keyName+value match against structured Set-Cookie/JSON/Headers!
       const found = trivial
         ? param.location === 'header' || param.location === 'query' || param.location === 'body'
           ? findProducerForParam(entries, currIdx, param, true)
@@ -976,7 +1101,7 @@ export function analyzeHarFlow(
 
       if (found) {
         let producerIncluded = visited.has(found.producerIndex);
-        if (!producerIncluded && currDepth < maxDepth && visited.size < maxNodes) {
+        if (!producerIncluded && expandProducers && currDepth < maxDepth && visited.size < maxNodes) {
           visited.add(found.producerIndex);
           depthMap.set(found.producerIndex, currDepth + 1);
           queue.push(found.producerIndex);
@@ -995,7 +1120,6 @@ export function analyzeHarFlow(
             confidence: found.confidence,
           });
         } else if (!trivial) {
-          // Never silently drop a param if producer was cut off by maxNodes/maxDepth
           unresolved.push({
             location: param.location,
             name: param.name,
@@ -1017,6 +1141,106 @@ export function analyzeHarFlow(
 
     incomingMap.set(currIdx, incoming);
     unresolvedMap.set(currIdx, unresolved);
+  };
+
+  while (queue.length > 0) {
+    const currIdx = queue.shift()!;
+    const currDepth = depthMap.get(currIdx) ?? 0;
+    analyzeEntryParams(currIdx, currDepth, true);
+  }
+
+  // Detect & fold async polling loops occurring between the earliest visited step and `targetIndex`
+  // (e.g. `POST /query` -> 9x `GET /status/{id}` polling until `status == "completed"` -> `GET /data/{id}`)
+  const pollingMetaByEntryIndex = new Map<number, PollingMeta>();
+  const initialOrdered = Array.from(visited).sort((a, b) => a - b);
+  if (initialOrdered.length >= 2) {
+    const minIdx = initialOrdered[0];
+    const groupsBySignature = new Map<string, HarEntryNode[]>();
+
+    for (let i = minIdx + 1; i < targetIndex; i++) {
+      const e = entries[i];
+      if (!e || e.isStaticAsset || e.status === 0 || e.status >= 500) continue;
+      const sig = `${e.method}::${e.url}::${e.requestBodyText}`;
+      const list = groupsBySignature.get(sig) || [];
+      list.push(e);
+      groupsBySignature.set(sig, list);
+    }
+
+    for (const group of groupsBySignature.values()) {
+      if (group.length < 2) continue;
+      const firstInGroup = group[0];
+      const lastInGroup = group[group.length - 1];
+
+      // Must show a response state transition (e.g. processing -> completed) OR already have a member in `visited`
+      const hasResponseChanged = firstInGroup.responseBodyText !== lastInGroup.responseBodyText;
+      const anyVisited = group.some((g) => visited.has(g.index));
+      if (!hasResponseChanged && !anyVisited) continue;
+
+      // Verify this polling group consumes a parameter produced by an already-selected step
+      let linksToFlow = false;
+      for (const param of lastInGroup.inputs) {
+        if (!includeCookies && param.location === 'cookie') continue;
+        if (isTrivialValue(param.value, param.location)) continue;
+        const found = findProducerForParam(entries, firstInGroup.index, param, false);
+        if (found && visited.has(found.producerIndex)) {
+          linksToFlow = true;
+          break;
+        }
+      }
+      if (!linksToFlow) continue;
+
+      // Collapse all repeated members of this polling group into the single final representative entry
+      const repIndex = lastInGroup.index;
+      for (const g of group) {
+        if (g.index !== repIndex && visited.has(g.index)) {
+          visited.delete(g.index);
+          incomingMap.delete(g.index);
+          unresolvedMap.delete(g.index);
+        }
+      }
+
+      if (!visited.has(repIndex) && visited.size < maxNodes) {
+        visited.add(repIndex);
+      }
+      if (visited.has(repIndex)) {
+        // Resolve the representative polling step's inputs against entries BEFORE the polling group started
+        const repIncoming: ParamTransfer[] = [];
+        const repUnresolved: UnresolvedParam[] = [];
+        for (const param of lastInGroup.inputs) {
+          if (!includeCookies && param.location === 'cookie') continue;
+          const trivial = isTrivialValue(param.value, param.location);
+          const found = trivial
+            ? param.location === 'header' || param.location === 'query' || param.location === 'body'
+              ? findProducerForParam(entries, firstInGroup.index, param, true)
+              : null
+            : findProducerForParam(entries, firstInGroup.index, param, false);
+
+          if (found && visited.has(found.producerIndex)) {
+            repIncoming.push({
+              fromStepIndex: found.producerIndex,
+              fromLocation: found.fromLocation,
+              fromPath: found.fromPath,
+              toLocation: param.location,
+              toName: param.name,
+              matchedValue: found.matchedValue,
+              valuePreview: truncateValue(param.value),
+              confidence: found.confidence,
+            });
+          } else if (!trivial) {
+            repUnresolved.push({
+              location: param.location,
+              name: param.name,
+              rawValue: param.value,
+              valuePreview: truncateValue(param.value),
+              hint: guessUnresolvedHint(param),
+            });
+          }
+        }
+        incomingMap.set(repIndex, repIncoming);
+        unresolvedMap.set(repIndex, repUnresolved);
+        pollingMetaByEntryIndex.set(repIndex, detectPollingTransition(group));
+      }
+    }
   }
 
   // Chronological order guarantees valid topological DAG order (every edge goes earlier -> later)
@@ -1080,6 +1304,7 @@ export function analyzeHarFlow(
     incoming: incomingMap.get(entryIdx) || [],
     outgoing: outgoingMap.get(entryIdx) || [],
     unresolved: unresolvedMap.get(entryIdx) || [],
+    polling: pollingMetaByEntryIndex.get(entryIdx),
   }));
 
   const edges = Array.from(edgeMap.values()).sort(

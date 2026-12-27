@@ -1044,6 +1044,15 @@ export function HarFlowDiagramPage({ onNavigateTool, onNotify }: ToolComponentPr
                         {step.entry.method}
                       </span>
 
+                      {step.polling && (
+                        <span
+                          title={`自动合并 ${step.polling.count} 次轮询请求（间隔约 ${step.polling.intervalSec}s）`}
+                          className="shrink-0 rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-700 dark:text-cyan-300"
+                        >
+                          轮询 ×{step.polling.count}
+                        </span>
+                      )}
+
                       <span
                         title={step.entry.url}
                         className="font-mono truncate text-xs font-semibold text-slate-700 dark:text-slate-200"

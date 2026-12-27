@@ -472,6 +472,16 @@ function buildFilteredHeaders(
   return out;
 }
 
+function toPyLiteral(val: string | number | boolean): string {
+  if (typeof val === 'boolean') return val ? 'True' : 'False';
+  if (typeof val === 'number') return String(val);
+  return toPySingleQuote(val);
+}
+
+function jsonPathToDataExpr(jsonPath: string, rootVar = 'data'): string {
+  return jsonPathToDirectExpr(jsonPath).replace(/^response\.json\(\)/, rootVar);
+}
+
 function formatSourceDisplay(location: ParamTransfer['fromLocation'], path: string): string {
   if (location === 'json') return jsonPathToDirectExpr(path);
   if (location === 'html') return 'response.text';
@@ -688,6 +698,65 @@ export function generateHarFlowClass(
   // Track cookies already stored in self.session (either via Set-Cookie or an earlier self.session.cookies.update)
   const sessionCookieValues = new Map<string, string>();
 
+  // Precompute common static headers shared across >= 2 steps so they are hoisted ONCE into
+  // `self.session.headers.update({...})` in `__init__` instead of repeated in every method!
+  const sharedSessionHeaders = new Map<string, { name: string; value: string }>(); // lowerName -> { name, value }
+  if (analysis.steps.length >= 2) {
+    const stepHeaderSnapshots: Array<Array<{ name: string; lower: string; value: string }>> = [];
+    for (const step of analysis.steps) {
+      const tracedSet = new Set<string>();
+      const unresolvedSet = new Set<string>();
+      for (const inc of step.incoming) {
+        if (inc.toLocation === 'header') tracedSet.add(inc.toName.toLowerCase());
+      }
+      for (const u of step.unresolved) {
+        if (u.location === 'header') unresolvedSet.add(u.name.toLowerCase());
+      }
+      for (const h of step.entry.requestHeaders) {
+        const leaf = h.name.toLowerCase();
+        if (sharedConstByKeyVal.has(`${leaf}::${h.value}`)) {
+          tracedSet.add(leaf);
+        }
+      }
+      const filtered = buildFilteredHeaders(step.entry, tracedSet, unresolvedSet, compactHeaders);
+      const staticOnly = filtered
+        .filter((h) => {
+          const lower = h.name.toLowerCase();
+          return !tracedSet.has(lower) && !unresolvedSet.has(lower);
+        })
+        .map((h) => ({ name: h.name, lower: h.name.toLowerCase(), value: h.value }));
+      stepHeaderSnapshots.push(staticOnly);
+    }
+
+    const valueCounts = new Map<string, Map<string, { count: number; origName: string }>>();
+    for (const list of stepHeaderSnapshots) {
+      for (const h of list) {
+        const byVal = valueCounts.get(h.lower) || new Map<string, { count: number; origName: string }>();
+        const prev = byVal.get(h.value);
+        byVal.set(h.value, { count: (prev?.count || 0) + 1, origName: prev?.origName || h.name });
+        valueCounts.set(h.lower, byVal);
+      }
+    }
+
+    for (const [lower, byVal] of valueCounts.entries()) {
+      // Never hoist Content-Type / Origin globally if a GET step doesn't send them (keep request-specific headers clean)
+      if (lower === 'content-type' || lower === 'origin') continue;
+      let topVal = '';
+      let topCount = 0;
+      let origName = lower;
+      for (const [val, meta] of byVal.entries()) {
+        if (meta.count > topCount) {
+          topCount = meta.count;
+          topVal = val;
+          origName = meta.origName;
+        }
+      }
+      if (topCount >= 2) {
+        sharedSessionHeaders.set(lower, { name: origName, value: topVal });
+      }
+    }
+  }
+
   for (const step of analysis.steps) {
     const funcName = stepFuncNames.get(step.stepNumber)!;
     const { entry } = step;
@@ -839,7 +908,16 @@ export function generateHarFlowClass(
           tracedHeaderSet.add(h.name.toLowerCase());
         }
       }
-      const filteredHeaders = buildFilteredHeaders(entry, tracedHeaderSet, unresolvedHeaderSet, compactHeaders);
+      const rawFilteredHeaders = buildFilteredHeaders(entry, tracedHeaderSet, unresolvedHeaderSet, compactHeaders);
+      // Omit headers already set to the exact same value on `self.session.headers` in `__init__`
+      const filteredHeaders = rawFilteredHeaders.filter((h) => {
+        const lower = h.name.toLowerCase();
+        if (headerTransfer.has(lower) || unresolvedHeader.has(lower) || lookupSharedConst(h.name, h.value)) {
+          return true;
+        }
+        const sharedH = sharedSessionHeaders.get(lower);
+        return !(sharedH && sharedH.value === h.value);
+      });
       if (filteredHeaders.length > 0) {
         const hEntries = filteredHeaders.map((h) => {
           const lower = h.name.toLowerCase();
@@ -983,14 +1061,38 @@ export function generateHarFlowClass(
         ? `self.session.${methodLower}(`
         : `self.session.request(${JSON.stringify(entry.method)}, `;
 
-      if (callArgs.length <= 2) {
-        bodyLines.push(`response = ${callHead}${callArgs.join(', ')})`);
-      } else {
-        bodyLines.push(`response = ${callHead}`);
-        for (const arg of callArgs) {
-          bodyLines.push(`    ${arg},`);
+      const buildCallLines = (): string[] => {
+        if (callArgs.length <= 2) {
+          return [`response = ${callHead}${callArgs.join(', ')})`];
         }
-        bodyLines.push(')');
+        const out = [`response = ${callHead}`];
+        for (const arg of callArgs) {
+          out.push(`    ${arg},`);
+        }
+        out.push(')');
+        return out;
+      };
+
+      if (step.polling) {
+        const { count, intervalSec, statusJsonPath, doneValue } = step.polling;
+        const maxAttempts = Math.max(20, count * 3);
+        bodyLines.push(`# 自动合并 ${count} 次轮询请求`);
+        bodyLines.push(`for _ in range(${maxAttempts}):`);
+        for (const cl of buildCallLines()) {
+          bodyLines.push(`    ${cl}`);
+        }
+        if (statusJsonPath && doneValue !== undefined) {
+          const checkExpr = jsonPathToDataExpr(statusJsonPath, 'data');
+          bodyLines.push('    data = response.json()');
+          bodyLines.push(`    if ${checkExpr} == ${toPyLiteral(doneValue)}:`);
+          bodyLines.push('        break');
+        } else {
+          bodyLines.push('    # TODO: 按响应状态补充终止条件后 break');
+          bodyLines.push('    break');
+        }
+        bodyLines.push(`    time.sleep(${intervalSec})`);
+      } else {
+        bodyLines.push(...buildCallLines());
       }
 
       bodyLines.push(`${logFn}(response.status_code)`);
@@ -1042,7 +1144,12 @@ export function generateHarFlowClass(
   const targetStep = analysis.steps[analysis.steps.length - 1];
   const className = toPascalClassName(targetStep?.entry.url || '');
 
+  const hasPollingStep = analysis.steps.some((s) => Boolean(s.polling));
+
   const classLines: string[] = [];
+  if (hasPollingStep) {
+    classLines.push('import time');
+  }
   if (target === 'curl_cffi') {
     classLines.push('from curl_cffi import requests');
   } else {
@@ -1060,6 +1167,13 @@ export function generateHarFlowClass(
     classLines.push('        self.session = session or requests.Session(impersonate="chrome")');
   } else {
     classLines.push('        self.session = session or requests.Session()');
+  }
+  if (sharedSessionHeaders.size > 0) {
+    classLines.push('        self.session.headers.update({');
+    for (const { name, value } of sharedSessionHeaders.values()) {
+      classLines.push(`            ${JSON.stringify(name)}: ${JSON.stringify(value)},`);
+    }
+    classLines.push('        })');
   }
 
   for (const art of stepArtifacts) {
