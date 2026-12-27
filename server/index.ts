@@ -27,6 +27,8 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-app.listen(PORT, () => {
-  console.log(`[HuangBox Server] API running at http://localhost:${PORT}`);
+const HOST = process.env.HOST || '0.0.0.0';
+
+app.listen(PORT, HOST, () => {
+  console.log(`[HuangBox Server] API running at http://${HOST}:${PORT}`);
 });

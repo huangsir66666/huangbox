@@ -1,4 +1,4 @@
-import { Braces, FileCode, Wand2, Terminal, Send, Workflow, GitBranch, QrCode } from 'lucide-react';
+import { Braces, FileCode, Wand2, Terminal, Send, Workflow, GitBranch, QrCode, Video } from 'lucide-react';
 import type { ToolDefinition } from '../types/tool';
 import { JsonFormatterTool } from './json-formatter/JsonFormatterTool';
 import { HtmlPreviewTool } from './html-preview/HtmlPreviewTool';
@@ -8,6 +8,7 @@ import { HttpClientTool } from './http-client/HttpClientTool';
 import { HarFlowTool } from './har-flow/HarFlowTool';
 import { HarFlowDiagramPage } from './har-flow/HarFlowDiagramPage';
 import { QrCodecTool } from './qr-codec/QrCodecTool';
+import { DouyinDownloaderTool } from './douyin-downloader/DouyinDownloaderTool';
 
 export const TOOLS_REGISTRY: ToolDefinition[] = [
   {
@@ -108,6 +109,19 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     keywords: ['qr', 'qrcode', '二维码', '扫码', '编码', '解码'],
     hasServerFeature: true,
     component: QrCodecTool,
+  },
+  {
+    id: 'douyin-downloader',
+    name: '抖音无水印解析',
+    shortName: '抖音解析',
+    description: '粘贴抖音分享文案解析无水印视频/图文，支持在线播放与多清晰度下载',
+    category: 'media',
+    icon: Video,
+    accentFrom: 'from-rose-500',
+    accentTo: 'to-pink-600',
+    keywords: ['douyin', '抖音', '无水印', '视频', '图文', '下载', '解析'],
+    hasServerFeature: true,
+    component: DouyinDownloaderTool,
   },
 ];
 

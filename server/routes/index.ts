@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { curlProxyRouter } from './curlProxy.js';
 import { qrRemoteRouter } from './qrRemote.js';
+import { douyinRouter } from './douyin.js';
 
 export const apiRouter = Router();
 
@@ -20,3 +21,4 @@ apiRouter.get('/health', (_req, res) => {
 // 注册各工具的服务端路由（新增需要后端的工具只需在这里挂载）
 apiRouter.use('/curl', curlProxyRouter);
 apiRouter.use('/qr', qrRemoteRouter);
+apiRouter.use('/douyin', douyinRouter);
