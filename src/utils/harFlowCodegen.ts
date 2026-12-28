@@ -1,6 +1,31 @@
 import { buildRequestFuncName, type PythonLogStyle, type PythonTarget } from './curlParser';
 import { jsonToPythonLiteral } from './jsonEngine';
-import type { FlowAnalysisResult, HarEntryNode, ParamTransfer, UnresolvedParam } from './harFlowEngine';
+import {
+  tryParseCompositeJson,
+  type CompositeEncoding,
+  type FlowAnalysisResult,
+  type HarEntryNode,
+  type ParamLocation,
+  type ParamTransfer,
+  type UnresolvedParam,
+} from './harFlowEngine';
+
+interface TransferInfo {
+  varName: string;
+  fromStepNumber: number;
+  sourceDisplay: string;
+  matchedValue: string;
+}
+
+interface CompositeFieldPlan {
+  parentLocation: ParamLocation;
+  parentName: string;
+  encoding: CompositeEncoding;
+  localVarName: string;
+  parsedObj: Record<string, unknown>;
+  innerTransfers: Map<string, TransferInfo>;
+  innerUnresolved: Map<string, UnresolvedParam>;
+}
 
 export interface StepOutputVar {
   varName: string;
@@ -65,10 +90,19 @@ const COMPACT_SKIP_HEADERS = new Set([
   'sec-fetch-dest',
   'sec-fetch-mode',
   'sec-fetch-site',
+  'sec-fetch-storage-access',
   'sec-fetch-user',
   'te',
   'upgrade-insecure-requests',
 ]);
+
+function isCompactSkipHeader(lowerName: string): boolean {
+  return (
+    COMPACT_SKIP_HEADERS.has(lowerName) ||
+    lowerName.startsWith('sec-fetch-') ||
+    lowerName.startsWith('sec-ch-')
+  );
+}
 
 function toPySingleQuote(str: string): string {
   return `'${str.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}'`;
@@ -249,20 +283,62 @@ export function buildResponseTextSplitExpr(sourceText: string, targetValue: stri
   return 'response.text';
 }
 
+function escapePyFStringPart(str: string): string {
+  return str
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\{/g, '{{')
+    .replace(/\}/g, '}}')
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n');
+}
+
+function safeDecodeURIComp(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
 function formatPyExprValue(
   rawValue: string,
-  matchedTransfer?: { varName: string; fromStepNumber: number; sourceDisplay: string }
+  matchedTransfer?: TransferInfo,
+  importsUsed?: { quote: boolean; json: boolean; base64: boolean }
 ): { expr: string; comment?: string } {
   if (!matchedTransfer) {
     return { expr: JSON.stringify(rawValue) };
   }
 
-  const { varName } = matchedTransfer;
+  const { varName, matchedValue } = matchedTransfer;
   const authPrefix = rawValue.match(/^(Bearer|Token|JWT)\s+(.+)$/i);
   if (authPrefix) {
     return {
       expr: `f"${authPrefix[1]} {self.${varName}}"`,
     };
+  }
+
+  if (matchedValue && rawValue !== matchedValue) {
+    // URL-encoded variant (e.g. Cookie stores `uVLH1+Rq...%3D%3D` while JSON returned `uVLH1+Rq...==`)
+    if (safeDecodeURIComp(rawValue) === matchedValue) {
+      if (importsUsed) importsUsed.quote = true;
+      const preservedSpecials = ['+', '/', ':', '@', '!', '$', '&', "'", '(', ')', '*', ',', ';', '=']
+        .filter((ch) => matchedValue.includes(ch) && rawValue.includes(ch))
+        .join('');
+      return {
+        expr: `quote(self.${varName}, safe=${toPySingleQuote(preservedSpecials)})`,
+      };
+    }
+
+    // Prefix / suffix wrapped value (e.g. `"B" + self.device_id` -> `f"B{self.device_id}"`)
+    const idx = rawValue.indexOf(matchedValue);
+    if (idx !== -1) {
+      const prefix = rawValue.slice(0, idx);
+      const suffix = rawValue.slice(idx + matchedValue.length);
+      return {
+        expr: `f"${escapePyFStringPart(prefix)}{self.${varName}}${escapePyFStringPart(suffix)}"`,
+      };
+    }
   }
 
   return {
@@ -328,22 +404,29 @@ function subtreeHasDynamicOrUnresolved(
 function renderAnnotatedJsonBody(
   value: unknown,
   pathPrefix: string,
-  transferByPath: Map<string, { varName: string; fromStepNumber: number; sourceDisplay: string }>,
+  transferByPath: Map<string, TransferInfo>,
   unresolvedByPath: Map<string, UnresolvedParam>,
   sharedConstByKeyVal: Map<string, { varName: string; firstStepNumber: number; hint: string }>,
   currentStepNumber: number,
   indentLevel = 0,
-  omitKnownStatic = false
+  omitKnownStatic = false,
+  compositeVarByPath?: Map<string, string>,
+  importsUsed?: { quote: boolean; json: boolean; base64: boolean }
 ): { code: string; omittedCount: number } {
   const pad = '    '.repeat(indentLevel);
   const nextPad = '    '.repeat(indentLevel + 1);
+
+  const compVar = compositeVarByPath?.get(pathPrefix);
+  if (compVar) {
+    return { code: compVar, omittedCount: 0 };
+  }
 
   if (value === null) return { code: 'None', omittedCount: 0 };
   if (typeof value === 'boolean') return { code: value ? 'True' : 'False', omittedCount: 0 };
   if (typeof value === 'number' || typeof value === 'string') {
     const tr = transferByPath.get(pathPrefix);
     if (tr) {
-      return { code: formatPyExprValue(String(value), tr).expr, omittedCount: 0 };
+      return { code: formatPyExprValue(String(value), tr, importsUsed).expr, omittedCount: 0 };
     }
     const leaf = pathPrefix.replace(/^\$\.?/, '').split('.').pop()?.toLowerCase() || '';
     const shared = sharedConstByKeyVal.get(`${leaf}::${String(value)}`);
@@ -359,7 +442,9 @@ function renderAnnotatedJsonBody(
     const items: string[] = [];
     value.forEach((item, idx) => {
       const childPath = `${pathPrefix}[${idx}]`;
-      const hasImportant = subtreeHasDynamicOrUnresolved(childPath, transferByPath, unresolvedByPath);
+      const hasImportant =
+        Boolean(compositeVarByPath?.has(childPath)) ||
+        subtreeHasDynamicOrUnresolved(childPath, transferByPath, unresolvedByPath);
       if (omitKnownStatic && !hasImportant) {
         omittedCount++;
         return;
@@ -374,10 +459,12 @@ function renderAnnotatedJsonBody(
         sharedConstByKeyVal,
         currentStepNumber,
         indentLevel + 1,
-        omitKnownStatic
+        omitKnownStatic,
+        compositeVarByPath,
+        importsUsed
       );
       omittedCount += rendered.omittedCount;
-      const comment = !tr && un ? `  # TODO: 未找到来源 (${un.hint})` : '';
+      const comment = !tr && !compositeVarByPath?.has(childPath) && un ? `  # TODO: 未找到来源 (${un.hint})` : '';
       items.push(`${nextPad}${rendered.code},${comment}`);
     });
     if (omitKnownStatic && items.length === 0) {
@@ -404,8 +491,11 @@ function renderAnnotatedJsonBody(
           ? sharedConstByKeyVal.get(`${leaf}::${String(v)}`)
           : undefined;
       const isSharedAtFirstStep = Boolean(shared && shared.firstStepNumber === currentStepNumber);
+      const isCompositeField = Boolean(compositeVarByPath?.has(childPath));
       const hasImportant =
-        isSharedAtFirstStep || subtreeHasDynamicOrUnresolved(childPath, transferByPath, unresolvedByPath);
+        isCompositeField ||
+        isSharedAtFirstStep ||
+        subtreeHasDynamicOrUnresolved(childPath, transferByPath, unresolvedByPath);
       if (omitKnownStatic && !hasImportant) {
         omittedCount++;
         continue;
@@ -420,11 +510,13 @@ function renderAnnotatedJsonBody(
         sharedConstByKeyVal,
         currentStepNumber,
         indentLevel + 1,
-        omitKnownStatic
+        omitKnownStatic,
+        compositeVarByPath,
+        importsUsed
       );
       omittedCount += rendered.omittedCount;
       // If hoisted to `self.xxx = ... # TODO` at top of first step, no need to duplicate TODO inline here
-      const comment = !tr && !shared && un ? `  # TODO: 未找到来源 (${un.hint})` : '';
+      const comment = !tr && !shared && !isCompositeField && un ? `  # TODO: 未找到来源 (${un.hint})` : '';
       lines.push(`${nextPad}${JSON.stringify(k)}: ${rendered.code},${comment}`);
     }
     if (omitKnownStatic && lines.length === 0) {
@@ -464,7 +556,7 @@ function buildFilteredHeaders(
     seen.add(lower);
 
     const isImportant = tracedHeaderNames.has(lower) || unresolvedHeaderNames.has(lower);
-    if (compactHeaders && !isImportant && COMPACT_SKIP_HEADERS.has(lower)) {
+    if (compactHeaders && !isImportant && isCompactSkipHeader(lower)) {
       continue;
     }
     out.push(h);
@@ -640,18 +732,20 @@ export function generateHarFlowClass(
   // Gather candidate unresolved non-cookie params and count how many steps contain that same key=value
   const firstUnresolvedByKeyVal = new Map<
     string,
-    { firstStepNumber: number; name: string; rawValue: string; hint: string }
+    { firstStepNumber: number; name: string; origName: string; rawValue: string; hint: string }
   >();
 
   for (const step of analysis.steps) {
     for (const u of step.unresolved) {
       if (u.location === 'cookie') continue;
-      const leaf = u.name.replace(/^\$\.?/, '').split('.').pop()?.toLowerCase() || u.name.toLowerCase();
+      const origLeaf = u.name.replace(/^\$\.?/, '').split('.').pop() || u.name;
+      const leaf = origLeaf.toLowerCase();
       const kvKey = `${leaf}::${u.rawValue}`;
       if (!firstUnresolvedByKeyVal.has(kvKey)) {
         firstUnresolvedByKeyVal.set(kvKey, {
           firstStepNumber: step.stepNumber,
           name: leaf,
+          origName: origLeaf,
           rawValue: u.rawValue,
           hint: u.hint,
         });
@@ -675,7 +769,7 @@ export function generateHarFlowClass(
     }
 
     if (usedInLaterStep) {
-      let candidate = toPyIdent(meta.name, 'const');
+      let candidate = toPyIdent(meta.origName, 'const');
       if (globalUsedVars.has(candidate)) {
         let idx = 2;
         while (globalUsedVars.has(`${candidate}_${idx}`)) idx++;
@@ -697,6 +791,7 @@ export function generateHarFlowClass(
   const stepArtifacts: StepCodeArtifact[] = [];
   // Track cookies already stored in self.session (either via Set-Cookie or an earlier self.session.cookies.update)
   const sessionCookieValues = new Map<string, string>();
+  const importsUsed = { quote: false, json: false, base64: false };
 
   // Precompute common static headers shared across >= 2 steps so they are hoisted ONCE into
   // `self.session.headers.update({...})` in `__init__` instead of repeated in every method!
@@ -765,16 +860,53 @@ export function generateHarFlowClass(
     const sessionManagedCookieSet = new Set<string>();
     const inputBindings: StepInputBinding[] = [];
 
-    const queryTransfer = new Map<string, { varName: string; fromStepNumber: number; sourceDisplay: string }>();
-    const headerTransfer = new Map<string, { varName: string; fromStepNumber: number; sourceDisplay: string }>();
-    const bodyTransfer = new Map<string, { varName: string; fromStepNumber: number; sourceDisplay: string }>();
-    const pathTransfer = new Map<number, { varName: string; fromStepNumber: number; sourceDisplay: string }>();
+    const queryTransfer = new Map<string, TransferInfo>();
+    const headerTransfer = new Map<string, TransferInfo>();
+    const cookieTransfer = new Map<string, TransferInfo>();
+    const bodyTransfer = new Map<string, TransferInfo>();
+    const pathTransfer = new Map<number, TransferInfo>();
+    const compositePlans = new Map<string, CompositeFieldPlan>(); // `${parentLocation}::${parentName}` -> plan
+    const usedLocalCompositeVars = new Set<string>(['url', 'params', 'headers', 'data', 'json_data', 'response']);
+
+    const getOrCreateCompositePlan = (
+      comp: NonNullable<ParamTransfer['composite']>,
+      parentRawValue: string
+    ): CompositeFieldPlan | null => {
+      const key = `${comp.parentLocation}::${comp.parentName}`;
+      const existing = compositePlans.get(key);
+      if (existing) return existing;
+      const parsed = tryParseCompositeJson(parentRawValue);
+      if (!parsed) return null;
+      let varName = toPyIdent(comp.parentName, 'payload');
+      if (usedLocalCompositeVars.has(varName)) {
+        let n = 2;
+        while (usedLocalCompositeVars.has(`${varName}_${n}`)) n++;
+        varName = `${varName}_${n}`;
+      }
+      usedLocalCompositeVars.add(varName);
+      const plan: CompositeFieldPlan = {
+        parentLocation: comp.parentLocation,
+        parentName: comp.parentName,
+        encoding: comp.encoding,
+        localVarName: varName,
+        parsedObj: parsed.parsed,
+        innerTransfers: new Map(),
+        innerUnresolved: new Map(),
+      };
+      compositePlans.set(key, plan);
+      return plan;
+    };
+
+    const findParentRawValue = (loc: ParamLocation, name: string): string => {
+      const found = entry.inputs.find((inp) => !inp.composite && inp.location === loc && inp.name === name);
+      return found?.value || '';
+    };
 
     for (const inc of step.incoming) {
       const fromStepNumber = entryIndexToStepNum.get(inc.fromStepIndex);
       if (!fromStepNumber) continue;
 
-      if (inc.fromLocation === 'set-cookie' && inc.toLocation === 'cookie') {
+      if (inc.fromLocation === 'set-cookie' && inc.toLocation === 'cookie' && !inc.composite) {
         if (!sessionManagedCookieSet.has(inc.toName)) {
           sessionManagedCookieSet.add(inc.toName);
           sessionManagedCookies.push(inc.toName);
@@ -795,9 +927,25 @@ export function generateHarFlowClass(
         valuePreview: inc.valuePreview,
       });
 
-      const info = { varName, fromStepNumber, sourceDisplay };
+      const info: TransferInfo = {
+        varName,
+        fromStepNumber,
+        sourceDisplay,
+        matchedValue: inc.matchedValue,
+      };
+
+      if (inc.composite) {
+        const rawParent = findParentRawValue(inc.composite.parentLocation, inc.composite.parentName);
+        const plan = getOrCreateCompositePlan(inc.composite, rawParent);
+        if (plan) {
+          plan.innerTransfers.set(inc.composite.innerPath, info);
+        }
+        continue;
+      }
+
       if (inc.toLocation === 'query') queryTransfer.set(inc.toName, info);
       else if (inc.toLocation === 'header') headerTransfer.set(inc.toName.toLowerCase(), info);
+      else if (inc.toLocation === 'cookie') cookieTransfer.set(inc.toName, info);
       else if (inc.toLocation === 'body') bodyTransfer.set(inc.toName, info);
       else if (inc.toLocation === 'path') {
         const m = inc.toName.match(/^path\[(\d+)\]$/);
@@ -811,10 +959,34 @@ export function generateHarFlowClass(
     const unresolvedCookieMap = new Map<string, UnresolvedParam>();
 
     for (const u of step.unresolved) {
+      if (u.composite) {
+        const key = `${u.composite.parentLocation}::${u.composite.parentName}`;
+        const plan = compositePlans.get(key);
+        if (plan) {
+          plan.innerUnresolved.set(u.composite.innerPath, u);
+          continue;
+        }
+      }
       if (u.location === 'query') unresolvedQuery.set(u.name, u);
       else if (u.location === 'header') unresolvedHeader.set(u.name.toLowerCase(), u);
       else if (u.location === 'body') unresolvedBody.set(u.name, u);
       else if (u.location === 'cookie') unresolvedCookieMap.set(u.name, u);
+    }
+
+    // Build quick lookup maps for composite fields per location
+    const compositeByQuery = new Map<string, CompositeFieldPlan>();
+    const compositeByHeader = new Map<string, CompositeFieldPlan>();
+    const compositeByCookie = new Map<string, CompositeFieldPlan>();
+    const compositeByBody = new Map<string, CompositeFieldPlan>();
+    const compositeBodyVarMap = new Map<string, string>();
+    for (const plan of compositePlans.values()) {
+      if (plan.parentLocation === 'query') compositeByQuery.set(plan.parentName, plan);
+      else if (plan.parentLocation === 'header') compositeByHeader.set(plan.parentName.toLowerCase(), plan);
+      else if (plan.parentLocation === 'cookie') compositeByCookie.set(plan.parentName, plan);
+      else if (plan.parentLocation === 'body') {
+        compositeByBody.set(plan.parentName, plan);
+        compositeBodyVarMap.set(plan.parentName, plan.localVarName);
+      }
     }
 
     // URL line
@@ -835,13 +1007,21 @@ export function generateHarFlowClass(
     }
 
     // Cookies that are NOT managed by earlier Set-Cookie AND not already set to the same value in self.session.cookies
-    const newOrChangedCookies: Array<{ name: string; value: string; unresolved?: UnresolvedParam }> = [];
+    const newOrChangedCookies: Array<{
+      name: string;
+      value: string;
+      transfer?: TransferInfo;
+      composite?: CompositeFieldPlan;
+      unresolved?: UnresolvedParam;
+    }> = [];
     for (const c of entry.requestCookies) {
       if (sessionManagedCookieSet.has(c.name)) continue;
       if (sessionCookieValues.get(c.name) === c.value) continue;
       newOrChangedCookies.push({
         name: c.name,
         value: c.value,
+        transfer: cookieTransfer.get(c.name),
+        composite: compositeByCookie.get(c.name),
         unresolved: unresolvedCookieMap.get(c.name),
       });
     }
@@ -869,13 +1049,47 @@ export function generateHarFlowClass(
 
       bodyLines.push(urlLine);
 
+      const emitCompositePlans = (plans: Iterable<CompositeFieldPlan>) => {
+        for (const plan of plans) {
+          importsUsed.json = true;
+          if (plan.encoding === 'base64-json') importsUsed.base64 = true;
+          const dictVar = `${plan.localVarName}_data`;
+          const rendered = renderAnnotatedJsonBody(
+            plan.parsedObj,
+            '$',
+            plan.innerTransfers,
+            plan.innerUnresolved,
+            sharedConstByKeyVal,
+            step.stepNumber,
+            0,
+            omitKnownStatic,
+            undefined,
+            importsUsed
+          );
+          omittedTotal += rendered.omittedCount;
+          bodyLines.push(`${dictVar} = ${rendered.code}`);
+          if (plan.encoding === 'base64-json') {
+            bodyLines.push(
+              `${plan.localVarName} = base64.b64encode(json.dumps(${dictVar}, separators=(",", ":")).encode()).decode()`
+            );
+          } else {
+            bodyLines.push(`${plan.localVarName} = json.dumps(${dictVar}, separators=(",", ":"))`);
+          }
+        }
+      };
+
       // Query params
       if (entry.queryParams.length > 0) {
+        emitCompositePlans(compositeByQuery.values());
         const qEntries = entry.queryParams.map((q) => {
+          const comp = compositeByQuery.get(q.name);
+          if (comp) {
+            return { key: q.name, expr: comp.localVarName, comment: undefined, isKnownStatic: false };
+          }
           const tr = queryTransfer.get(q.name);
           const un = unresolvedQuery.get(q.name);
           if (tr) {
-            const fmt = formatPyExprValue(q.value, tr);
+            const fmt = formatPyExprValue(q.value, tr, importsUsed);
             return { key: q.name, expr: fmt.expr, comment: fmt.comment, isKnownStatic: false };
           }
           const shared = lookupSharedConst(q.name, q.value);
@@ -900,7 +1114,7 @@ export function generateHarFlowClass(
       }
 
       // Headers
-      const tracedHeaderSet = new Set(headerTransfer.keys());
+      const tracedHeaderSet = new Set([...headerTransfer.keys(), ...compositeByHeader.keys()]);
       const unresolvedHeaderSet = new Set(unresolvedHeader.keys());
       // Keep headers that reference a shared constant even in compact header filter
       for (const h of entry.requestHeaders) {
@@ -912,19 +1126,29 @@ export function generateHarFlowClass(
       // Omit headers already set to the exact same value on `self.session.headers` in `__init__`
       const filteredHeaders = rawFilteredHeaders.filter((h) => {
         const lower = h.name.toLowerCase();
-        if (headerTransfer.has(lower) || unresolvedHeader.has(lower) || lookupSharedConst(h.name, h.value)) {
+        if (
+          headerTransfer.has(lower) ||
+          compositeByHeader.has(lower) ||
+          unresolvedHeader.has(lower) ||
+          lookupSharedConst(h.name, h.value)
+        ) {
           return true;
         }
         const sharedH = sharedSessionHeaders.get(lower);
         return !(sharedH && sharedH.value === h.value);
       });
       if (filteredHeaders.length > 0) {
+        emitCompositePlans(compositeByHeader.values());
         const hEntries = filteredHeaders.map((h) => {
           const lower = h.name.toLowerCase();
+          const comp = compositeByHeader.get(lower);
+          if (comp) {
+            return { key: h.name, expr: comp.localVarName, comment: undefined, isKnownStatic: false };
+          }
           const tr = headerTransfer.get(lower);
           const un = unresolvedHeader.get(lower);
           if (tr) {
-            const fmt = formatPyExprValue(h.value, tr);
+            const fmt = formatPyExprValue(h.value, tr, importsUsed);
             return { key: h.name, expr: fmt.expr, comment: fmt.comment, isKnownStatic: false };
           }
           const shared = lookupSharedConst(h.name, h.value);
@@ -950,12 +1174,35 @@ export function generateHarFlowClass(
 
       // Cookies: merge into self.session.cookies via `.update({...})` so previous session cookies are NEVER overwritten/lost!
       if (newOrChangedCookies.length > 0) {
-        const cookieEntries = newOrChangedCookies.map((c) => ({
-          key: c.name,
-          expr: JSON.stringify(c.value),
-          comment: c.unresolved ? `TODO: 未找到来源 (${c.unresolved.hint})` : undefined,
-          isKnownStatic: !c.unresolved,
-        }));
+        const activeCookiePlans = newOrChangedCookies
+          .map((c) => c.composite)
+          .filter((p): p is CompositeFieldPlan => Boolean(p));
+        emitCompositePlans(activeCookiePlans);
+        const cookieEntries = newOrChangedCookies.map((c) => {
+          if (c.composite) {
+            return {
+              key: c.name,
+              expr: c.composite.localVarName,
+              comment: undefined,
+              isKnownStatic: false,
+            };
+          }
+          if (c.transfer) {
+            const fmt = formatPyExprValue(c.value, c.transfer, importsUsed);
+            return {
+              key: c.name,
+              expr: fmt.expr,
+              comment: fmt.comment,
+              isKnownStatic: false,
+            };
+          }
+          return {
+            key: c.name,
+            expr: JSON.stringify(c.value),
+            comment: c.unresolved ? `TODO: 未找到来源 (${c.unresolved.hint})` : undefined,
+            isKnownStatic: !c.unresolved,
+          };
+        });
         const kept = omitKnownStatic ? cookieEntries.filter((e) => !e.isKnownStatic) : cookieEntries;
         const omittedCk = cookieEntries.length - kept.length;
         omittedTotal += omittedCk;
@@ -978,6 +1225,7 @@ export function generateHarFlowClass(
       // Request Body
       let bodyArg = '';
       if (entry.requestBodyText.trim()) {
+        emitCompositePlans(compositeByBody.values());
         const trimmed = entry.requestBodyText.trim();
         const looksJson =
           entry.requestBodyMime.toLowerCase().includes('json') ||
@@ -999,7 +1247,9 @@ export function generateHarFlowClass(
               sharedConstByKeyVal,
               step.stepNumber,
               0,
-              omitKnownStatic
+              omitKnownStatic,
+              compositeBodyVarMap,
+              importsUsed
             );
             bodyLines.push(`json_data = ${rendered.code}`);
             omittedTotal += rendered.omittedCount;
@@ -1015,10 +1265,15 @@ export function generateHarFlowClass(
           const sp = new URLSearchParams(trimmed);
           const fEntries: Array<{ key: string; expr: string; comment?: string; isKnownStatic?: boolean }> = [];
           sp.forEach((v, k) => {
+            const comp = compositeByBody.get(k);
+            if (comp) {
+              fEntries.push({ key: k, expr: comp.localVarName, comment: undefined, isKnownStatic: false });
+              return;
+            }
             const tr = bodyTransfer.get(k);
             const un = unresolvedBody.get(k);
             if (tr) {
-              const fmt = formatPyExprValue(v, tr);
+              const fmt = formatPyExprValue(v, tr, importsUsed);
               fEntries.push({ key: k, expr: fmt.expr, comment: fmt.comment, isKnownStatic: false });
             } else {
               const shared = lookupSharedConst(k, v);
@@ -1147,8 +1402,17 @@ export function generateHarFlowClass(
   const hasPollingStep = analysis.steps.some((s) => Boolean(s.polling));
 
   const classLines: string[] = [];
+  if (importsUsed.base64) {
+    classLines.push('import base64');
+  }
+  if (importsUsed.json) {
+    classLines.push('import json');
+  }
   if (hasPollingStep) {
     classLines.push('import time');
+  }
+  if (importsUsed.quote) {
+    classLines.push('from urllib.parse import quote');
   }
   if (target === 'curl_cffi') {
     classLines.push('from curl_cffi import requests');

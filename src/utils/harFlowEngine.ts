@@ -2,12 +2,21 @@ import type { HttpHandoffPayload } from './curlParser';
 
 export type ParamLocation = 'query' | 'header' | 'cookie' | 'body' | 'path';
 export type SourceLocation = 'set-cookie' | 'json' | 'header' | 'html';
+export type CompositeEncoding = 'base64-json' | 'json-string';
+
+export interface CompositeParentMeta {
+  parentLocation: ParamLocation;
+  parentName: string;
+  encoding: CompositeEncoding;
+  innerPath: string;
+}
 
 export interface ExtractedParam {
   location: ParamLocation;
   name: string;
   value: string;
   matchCandidates: string[];
+  composite?: CompositeParentMeta;
 }
 
 export interface ProducedField {
@@ -55,6 +64,7 @@ export interface ParamTransfer {
   matchedValue: string;
   valuePreview: string;
   confidence: 'high' | 'medium';
+  composite?: CompositeParentMeta;
 }
 
 export interface UnresolvedParam {
@@ -63,6 +73,7 @@ export interface UnresolvedParam {
   rawValue: string;
   valuePreview: string;
   hint: string;
+  composite?: CompositeParentMeta;
 }
 
 export interface PollingMeta {
@@ -158,6 +169,7 @@ const IGNORED_REQUEST_HEADERS = new Set([
   'sec-fetch-dest',
   'sec-fetch-mode',
   'sec-fetch-site',
+  'sec-fetch-storage-access',
   'sec-fetch-user',
   'te',
   'upgrade-insecure-requests',
@@ -167,6 +179,15 @@ const IGNORED_REQUEST_HEADERS = new Set([
   ':path',
   ':scheme',
 ]);
+
+function isIgnoredRequestHeader(lowerName: string): boolean {
+  return (
+    IGNORED_REQUEST_HEADERS.has(lowerName) ||
+    lowerName.startsWith('sec-fetch-') ||
+    lowerName.startsWith('sec-ch-') ||
+    lowerName.startsWith(':')
+  );
+}
 
 const TRIVIAL_VALUES = new Set([
   '',
@@ -205,6 +226,19 @@ const TRIVIAL_VALUES = new Set([
   'desc',
   'all',
   'default',
+  'active',
+  'inactive',
+  'empty',
+  'cors',
+  'no-cors',
+  'navigate',
+  'document',
+  'same-origin',
+  'same-site',
+  'cross-site',
+  'popup',
+  'success',
+  'error',
 ]);
 
 const IGNORED_RESPONSE_HEADERS = new Set([
@@ -255,12 +289,72 @@ const STATIC_MIME_REGEX = /^(?:image\/|font\/|audio\/|video\/|text\/css)/i;
 
 function safeDecodeBase64(b64: string): string {
   try {
-    const bin = atob(b64);
+    const normalized = b64.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    const bin = atob(padded);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
   } catch {
     return '';
+  }
+}
+
+export function tryParseCompositeJson(
+  raw: string
+): { encoding: CompositeEncoding; parsed: Record<string, unknown> } | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 4 || trimmed.length > 65536) return null;
+
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0) {
+        return { encoding: 'json-string', parsed: obj as Record<string, unknown> };
+      }
+    } catch {
+      // not valid JSON
+    }
+    return null;
+  }
+
+  // Base64 / Base64URL encoded JSON object (commonly starts with "ey" = base64("{\""))
+  if (trimmed.length >= 16 && /^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(trimmed)) {
+    const decoded = safeDecodeBase64(trimmed).trim();
+    if (decoded.startsWith('{') && decoded.endsWith('}')) {
+      try {
+        const obj = JSON.parse(decoded);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length > 0) {
+          return { encoding: 'base64-json', parsed: obj as Record<string, unknown> };
+        }
+      } catch {
+        // not base64-encoded JSON
+      }
+    }
+  }
+
+  return null;
+}
+
+function isScriptAssetEntry(entry: HarEntryNode): boolean {
+  return (
+    /\.(?:m?js)(?:\?|$)/i.test(entry.pathname) ||
+    /(?:javascript|ecmascript)/i.test(entry.mimeType)
+  );
+}
+
+function getRegistrableDomain(origin: string): string {
+  try {
+    const host = new URL(origin).hostname.toLowerCase();
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length <= 2) return host;
+    const lastTwo = parts.slice(-2).join('.');
+    if (['com.cn', 'net.cn', 'org.cn', 'gov.cn', 'co.uk', 'co.jp'].includes(lastTwo) && parts.length >= 3) {
+      return parts.slice(-3).join('.');
+    }
+    return lastTwo;
+  } catch {
+    return origin.toLowerCase();
   }
 }
 
@@ -336,18 +430,21 @@ function flattenJsonFields(
   value: unknown,
   prefix = '$',
   out: Array<{ path: string; key: string; value: string }> = [],
-  depth = 0
+  depth = 0,
+  expandEmbeddedJson = true,
+  maxValLen = 4000
 ): Array<{ path: string; key: string; value: string }> {
   if (depth > 8 || out.length > 1500 || value === null || value === undefined) return out;
 
   if (typeof value === 'string' || typeof value === 'number') {
     const str = String(value).trim();
-    if (str.length >= 2 && str.length <= 4000) {
+    if (str.length >= 2 && str.length <= maxValLen) {
       const keyMatch = prefix.match(/\.([^.[\]]+)$/);
       out.push({ path: prefix, key: keyMatch ? keyMatch[1] : prefix, value: str });
 
-      // Handle double-encoded JSON strings inside JSON (very common in APIs)
+      // Handle double-encoded JSON strings inside JSON responses
       if (
+        expandEmbeddedJson &&
         typeof value === 'string' &&
         depth < 6 &&
         ((str.startsWith('{') && str.endsWith('}')) || (str.startsWith('[') && str.endsWith(']')))
@@ -355,7 +452,7 @@ function flattenJsonFields(
         try {
           const inner = JSON.parse(str);
           if (inner && typeof inner === 'object') {
-            flattenJsonFields(inner, prefix, out, depth + 1);
+            flattenJsonFields(inner, prefix, out, depth + 1, expandEmbeddedJson, maxValLen);
           }
         } catch {
           // not embedded json
@@ -368,7 +465,7 @@ function flattenJsonFields(
   if (Array.isArray(value)) {
     const limit = Math.min(value.length, 100);
     for (let i = 0; i < limit; i++) {
-      flattenJsonFields(value[i], `${prefix}[${i}]`, out, depth + 1);
+      flattenJsonFields(value[i], `${prefix}[${i}]`, out, depth + 1, expandEmbeddedJson, maxValLen);
     }
     return out;
   }
@@ -378,7 +475,7 @@ function flattenJsonFields(
       const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
         ? `${prefix}.${k}`
         : `${prefix}[${JSON.stringify(k)}]`;
-      flattenJsonFields(v, nextPath, out, depth + 1);
+      flattenJsonFields(v, nextPath, out, depth + 1, expandEmbeddedJson, maxValLen);
     }
   }
 
@@ -539,7 +636,12 @@ export function parseHarContent(rawJsonText: string): {
       // Extract request inputs
       const inputs: ExtractedParam[] = [];
       const seenInput = new Set<string>();
-      const pushInput = (location: ParamLocation, name: string, value: string) => {
+      const pushInput = (
+        location: ParamLocation,
+        name: string,
+        value: string,
+        composite?: CompositeParentMeta
+      ) => {
         const trimmed = value.trim();
         if (!trimmed) return;
         const key = `${location}::${name}::${trimmed}`;
@@ -550,7 +652,29 @@ export function parseHarContent(rawJsonText: string): {
           name,
           value: trimmed,
           matchCandidates: buildCandidates(trimmed),
+          composite,
         });
+
+        // Unpack composite Base64-JSON or JSON-string parameters (1 level deep) so inner tokens
+        // like `aliRid = base64({"certifyId": ..., "securityToken": ...})` or `CaptchaVerifyParam = "{...}"`
+        // can be traced individually to their true upstream producers!
+        if (!composite && location !== 'path') {
+          const unpacked = tryParseCompositeJson(trimmed);
+          if (unpacked) {
+            const tag = unpacked.encoding === 'base64-json' ? 'b64' : 'json';
+            const innerFields = flattenJsonFields(unpacked.parsed, '$', [], 0, false, 32000);
+            for (const f of innerFields) {
+              const innerKeySuffix = f.path.replace(/^\$\.?/, '');
+              if (!innerKeySuffix) continue;
+              pushInput(location, `${name}(${tag}).${innerKeySuffix}`, f.value, {
+                parentLocation: location,
+                parentName: name,
+                encoding: unpacked.encoding,
+                innerPath: f.path,
+              });
+            }
+          }
+        }
       };
 
       for (const q of queryParams) {
@@ -561,7 +685,7 @@ export function parseHarContent(rawJsonText: string): {
       }
       for (const h of requestHeaders) {
         const lower = h.name.toLowerCase();
-        if (IGNORED_REQUEST_HEADERS.has(lower)) continue;
+        if (isIgnoredRequestHeader(lower)) continue;
         pushInput('header', h.name, h.value);
       }
 
@@ -578,7 +702,7 @@ export function parseHarContent(rawJsonText: string): {
         ) {
           try {
             const parsedBody = JSON.parse(trimmedBody);
-            for (const f of flattenJsonFields(parsedBody)) {
+            for (const f of flattenJsonFields(parsedBody, '$', [], 0, false, 32000)) {
               pushInput('body', f.path, f.value);
             }
             bodyParsed = true;
@@ -769,6 +893,9 @@ function guessUnresolvedHint(param: ExtractedParam): string {
   if (/(?:sign|sig|signature|hmac|digest|hash|md5|sha|checksum|encrypt|cipher|fp|fingerprint)/.test(lowerName)) {
     return '疑似前端签名 / 加密计算';
   }
+  if (param.value.length >= 120 && /^[A-Za-z0-9+/=_-]+$/.test(param.value)) {
+    return '疑似前端加密 / 设备指纹数据';
+  }
   if (/(?:^_?t$|timestamp|time|ts$|nonce|rand|random|uuid|trace|req_?id|request_?id)/.test(lowerName)) {
     return '疑似时间戳 / 随机值';
   }
@@ -789,6 +916,9 @@ function entryInputsContainValue(entry: HarEntryNode, value: string): boolean {
   const lowerVal = value.toLowerCase();
   for (const inp of entry.inputs) {
     if (inp.value === value || (value.length >= 12 && inp.value.toLowerCase() === lowerVal)) {
+      return true;
+    }
+    if (value.length >= 16 && inp.value.length > value.length && inp.value.includes(value)) {
       return true;
     }
     if (inp.matchCandidates.some((c) => c === value || (value.length >= 12 && c.toLowerCase() === lowerVal))) {
@@ -813,6 +943,8 @@ function findProducerForParam(
   const candidates = param.matchCandidates;
   if (candidates.length === 0) return null;
 
+  const currEntry = entries[currentIndex];
+  const currDomain = currEntry ? getRegistrableDomain(currEntry.origin) : '';
   const normParamName = normalizeKeyName(param.name);
 
   let bestMatch: {
@@ -824,10 +956,11 @@ function findProducerForParam(
     confidence: 'high' | 'medium';
   } | null = null;
 
-  // Scan ALL earlier entries (never restricted by UI filters; only skip binary media like PNG/MP4)
+  // Scan ALL earlier entries (never restricted by UI filters; skip preflight/tunnel/binary/error entries)
   for (let i = currentIndex - 1; i >= 0; i--) {
     const earlier = entries[i];
     if (earlier.status === 0 || earlier.status >= 500) continue;
+    if (earlier.method === 'OPTIONS' || earlier.method === 'CONNECT') continue;
 
     // 1. Check structured producedFields (Set-Cookie, JSON, Response Headers, HTML meta/input)
     for (const field of earlier.producedFields) {
@@ -837,6 +970,7 @@ function findProducerForParam(
       }
 
       const fieldDecoded = safeUrlDecode(field.value);
+      let isAffixMatch = false;
       const hitCand = candidates.find((cand) => {
         if (cand === field.value || cand === fieldDecoded) return true;
         // Case-insensitive exact match for long hex/token strings (e.g., EA2679... vs ea2679...)
@@ -845,21 +979,35 @@ function findProducerForParam(
         }
         return false;
       });
-      if (!hitCand) continue;
+
+      // Also support prefix/suffix wrapped structured values (e.g. "B" + deviceId, "prefix_" + token)
+      const affixHit =
+        !hitCand && !requireKeyNameMatch && field.value.length >= 12
+          ? candidates.find(
+              (cand) =>
+                cand.length > field.value.length &&
+                cand.length <= field.value.length + 32 &&
+                (cand.includes(field.value) || (fieldDecoded.length >= 12 && cand.includes(fieldDecoded)))
+            )
+          : undefined;
+      if (affixHit) isAffixMatch = true;
+
+      if (!hitCand && !affixHit) continue;
 
       let score = 0;
       if (param.location === 'cookie' && field.location === 'set-cookie') {
-        score = field.name === param.name ? 120 : 80;
+        const sameDomain = currDomain && getRegistrableDomain(earlier.origin) === currDomain;
+        score = field.name === param.name ? (sameDomain ? 120 : 85) : 75;
       } else if (field.location === 'set-cookie') {
         score = normFieldName === normParamName ? 115 : 95;
       } else if (field.location === 'json') {
-        score = 95;
+        score = isAffixMatch ? 90 : 95;
         if (normFieldName === normParamName) score += 20;
       } else if (field.location === 'header') {
-        score = 90;
+        score = isAffixMatch ? 85 : 90;
         if (normFieldName === normParamName) score += 15;
       } else if (field.location === 'html') {
-        score = 85;
+        score = isAffixMatch ? 80 : 85;
         if (normFieldName === normParamName) score += 15;
       } else {
         score = 70;
@@ -940,8 +1088,16 @@ function findProducerForParam(
       }
     }
 
-    // 3. Full-body text search across ALL non-binary responses (HTML, JS, JSON, plain text up to 5MB)
-    if ((!bestMatch || bestMatch.score < 55) && !earlier.isBinaryAsset && earlier.responseBodyText && earlier.responseBodyText.length <= 5_000_000) {
+    // 3. Full-body text search across dynamic non-binary, non-static-JS responses (HTML, JSON, plain text up to 5MB)
+    // Skip static `.js` bundles so hardcoded SDK config constants inside JS files don't pollute API replay flows.
+    if (
+      (!bestMatch || bestMatch.score < 55) &&
+      !earlier.isBinaryAsset &&
+      !earlier.isStaticAsset &&
+      !isScriptAssetEntry(earlier) &&
+      earlier.responseBodyText &&
+      earlier.responseBodyText.length <= 5_000_000
+    ) {
       for (const cand of candidates) {
         if (cand.length < 6) continue;
         const pos = earlier.responseBodyText.indexOf(cand);
@@ -1088,17 +1244,27 @@ export function analyzeHarFlow(
 
     const incoming: ParamTransfer[] = [];
     const unresolved: UnresolvedParam[] = [];
+    const resolvedParentKeys = new Set<string>();
+    const compositeParentHasMatchedChild = new Set<string>();
 
-    for (const param of currEntry.inputs) {
-      if (!includeCookies && param.location === 'cookie') continue;
+    const topLevelInputs = currEntry.inputs.filter((p) => !p.composite);
+    const compositeChildInputs = currEntry.inputs.filter((p) => Boolean(p.composite));
 
+    const resolveSingleParam = (param: ExtractedParam) => {
+      if (!includeCookies && param.location === 'cookie') return { matched: false as const };
       const trivial = isTrivialValue(param.value, param.location);
       const found = trivial
         ? param.location === 'header' || param.location === 'query' || param.location === 'body'
           ? findProducerForParam(entries, currIdx, param, true)
           : null
         : findProducerForParam(entries, currIdx, param, false);
+      return { matched: Boolean(found), found, trivial };
+    };
 
+    // Pass 1: resolve top-level parameters first
+    const pendingTopUnresolved: Array<{ param: ExtractedParam; hint: string }> = [];
+    for (const param of topLevelInputs) {
+      const { found, trivial } = resolveSingleParam(param);
       if (found) {
         let producerIncluded = visited.has(found.producerIndex);
         if (!producerIncluded && expandProducers && currDepth < maxDepth && visited.size < maxNodes) {
@@ -1109,6 +1275,7 @@ export function analyzeHarFlow(
         }
 
         if (producerIncluded) {
+          resolvedParentKeys.add(`${param.location}::${param.name}`);
           incoming.push({
             fromStepIndex: found.producerIndex,
             fromLocation: found.fromLocation,
@@ -1120,21 +1287,89 @@ export function analyzeHarFlow(
             confidence: found.confidence,
           });
         } else if (!trivial) {
-          unresolved.push({
+          pendingTopUnresolved.push({
+            param,
+            hint: `来源超出最大链路限制 (原请求 #${found.producerIndex + 1})`,
+          });
+        }
+      } else if (!trivial) {
+        pendingTopUnresolved.push({
+          param,
+          hint: guessUnresolvedHint(param),
+        });
+      }
+    }
+
+    // Pass 2: resolve unpacked composite children ONLY when their parent parameter was NOT directly resolved
+    const childUnresolvedByParent = new Map<string, UnresolvedParam[]>();
+    for (const param of compositeChildInputs) {
+      const comp = param.composite!;
+      const parentKey = `${comp.parentLocation}::${comp.parentName}`;
+      if (resolvedParentKeys.has(parentKey)) continue;
+
+      const { found, trivial } = resolveSingleParam(param);
+      if (found) {
+        let producerIncluded = visited.has(found.producerIndex);
+        if (!producerIncluded && expandProducers && currDepth < maxDepth && visited.size < maxNodes) {
+          visited.add(found.producerIndex);
+          depthMap.set(found.producerIndex, currDepth + 1);
+          queue.push(found.producerIndex);
+          producerIncluded = true;
+        }
+
+        if (producerIncluded) {
+          compositeParentHasMatchedChild.add(parentKey);
+          incoming.push({
+            fromStepIndex: found.producerIndex,
+            fromLocation: found.fromLocation,
+            fromPath: found.fromPath,
+            toLocation: param.location,
+            toName: param.name,
+            matchedValue: found.matchedValue,
+            valuePreview: truncateValue(param.value),
+            confidence: found.confidence,
+            composite: comp,
+          });
+        } else if (!trivial) {
+          const list = childUnresolvedByParent.get(parentKey) || [];
+          list.push({
             location: param.location,
             name: param.name,
             rawValue: param.value,
             valuePreview: truncateValue(param.value),
             hint: `来源超出最大链路限制 (原请求 #${found.producerIndex + 1})`,
+            composite: comp,
           });
+          childUnresolvedByParent.set(parentKey, list);
         }
       } else if (!trivial) {
-        unresolved.push({
+        const list = childUnresolvedByParent.get(parentKey) || [];
+        list.push({
           location: param.location,
           name: param.name,
           rawValue: param.value,
           valuePreview: truncateValue(param.value),
           hint: guessUnresolvedHint(param),
+          composite: comp,
+        });
+        childUnresolvedByParent.set(parentKey, list);
+      }
+    }
+
+    // Finalize unresolved: if a composite parent had >=1 matched child, drop the opaque parent TODO
+    // and report only its genuinely unresolved inner fields; otherwise keep only the parent TODO.
+    for (const item of pendingTopUnresolved) {
+      const parentKey = `${item.param.location}::${item.param.name}`;
+      if (compositeParentHasMatchedChild.has(parentKey)) {
+        const childUn = childUnresolvedByParent.get(parentKey);
+        if (childUn) unresolved.push(...childUn);
+      } else {
+        unresolved.push({
+          location: item.param.location,
+          name: item.param.name,
+          rawValue: item.param.value,
+          valuePreview: truncateValue(item.param.value),
+          hint: item.hint,
         });
       }
     }
@@ -1207,6 +1442,7 @@ export function analyzeHarFlow(
         const repIncoming: ParamTransfer[] = [];
         const repUnresolved: UnresolvedParam[] = [];
         for (const param of lastInGroup.inputs) {
+          if (param.composite) continue;
           if (!includeCookies && param.location === 'cookie') continue;
           const trivial = isTrivialValue(param.value, param.location);
           const found = trivial
