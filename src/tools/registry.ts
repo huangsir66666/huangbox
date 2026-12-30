@@ -1,6 +1,7 @@
-import { Braces, FileCode, Wand2, Terminal, Send, Workflow, GitBranch, QrCode, Video } from 'lucide-react';
+import { Braces, FileCode, Wand2, Terminal, Send, Workflow, GitBranch, QrCode, Video, KeyRound } from 'lucide-react';
 import type { ToolDefinition } from '../types/tool';
 import { JsonFormatterTool } from './json-formatter/JsonFormatterTool';
+import { TextCodecTool } from './text-codec/TextCodecTool';
 import { HtmlPreviewTool } from './html-preview/HtmlPreviewTool';
 import { JsDeobfuscatorTool } from './js-deobfuscator/JsDeobfuscatorTool';
 import { CurlToPythonTool } from './curl-to-python/CurlToPythonTool';
@@ -22,6 +23,18 @@ export const TOOLS_REGISTRY: ToolDefinition[] = [
     accentTo: 'to-violet-600',
     keywords: ['json', 'format', '格式化', '树形', 'typescript', 'yaml'],
     component: JsonFormatterTool,
+  },
+  {
+    id: 'text-codec',
+    name: '文本加解码',
+    shortName: '文本加解码',
+    description: '输入文本实时生成 Base64 / URL / Unicode / Hex / MD5 / SHA / HMAC，支持双向解码',
+    category: 'text',
+    icon: KeyRound,
+    accentFrom: 'from-teal-500',
+    accentTo: 'to-emerald-600',
+    keywords: ['base64', 'urlencode', 'md5', 'sha256', 'sha1', 'sha512', 'hmac', 'unicode', 'hex', 'jwt', '加密', '编码', '解码'],
+    component: TextCodecTool,
   },
   {
     id: 'html-preview',

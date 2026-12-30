@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Video,
   Search,
@@ -8,6 +8,7 @@ import {
   Download,
   ExternalLink,
   Copy,
+  ClipboardPaste,
   Loader2,
   AlertCircle,
   Heart,
@@ -21,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { ToolComponentProps } from '../../types/tool';
 import { useLocalStorageState } from '../../hooks/useLocalStorageState';
+import { copyTextSafe, readClipboardTextSafe } from '../../utils/clipboard';
 
 interface DouyinQuality {
   id: string;
@@ -85,34 +87,6 @@ function buildStreamUrl(resultId: string, itemId: string, download = false): str
   return `/api/douyin/stream?${params.toString()}`;
 }
 
-async function copyTextSafe(value: string): Promise<boolean> {
-  if (!value) return false;
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-    try {
-      await navigator.clipboard.writeText(value);
-      return true;
-    } catch {
-      // Fallback for non-HTTPS (HTTP IP) contexts on mobile/desktop browsers
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = value;
-    ta.setAttribute('readonly', 'true');
-    ta.style.position = 'fixed';
-    ta.style.top = '-9999px';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
-}
-
 interface PreviewModalItem {
   src: string;
   itemId: string;
@@ -134,6 +108,7 @@ export function DouyinDownloaderTool({
   const [playError, setPlayError] = useState('');
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
   const [previewItem, setPreviewItem] = useState<PreviewModalItem | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     cachedResult = result;
@@ -150,8 +125,9 @@ export function DouyinDownloaderTool({
     }
   }, [handoff, onConsumeHandoff, setText]);
 
-  const handleParse = async () => {
-    if (loading || !text.trim()) return;
+  const handleParse = async (overrideText?: string) => {
+    const targetText = (overrideText ?? text).trim();
+    if (loading || !targetText) return;
     if (!serverOnline) {
       setError('后端解析服务未连接，请确认服务已启动。');
       return;
@@ -164,7 +140,7 @@ export function DouyinDownloaderTool({
       const resp = await fetch('/api/douyin/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text: targetText }),
       });
       const data = (await resp.json().catch(() => null)) as
         | { ok: true; result: DouyinParseResult }
@@ -181,6 +157,33 @@ export function DouyinDownloaderTool({
       setError('请求解析服务失败，请检查网络或后端状态。');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleQuickPaste = async () => {
+    const res = await readClipboardTextSafe();
+    if (!res.ok) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+      onNotify(
+        res.reason === 'unsupported'
+          ? '当前 HTTP 环境浏览器限制读取剪贴板，请直接粘贴（粘贴后自动解析）'
+          : '未获得剪贴板读取权限，请直接粘贴（粘贴后自动解析）',
+        'info'
+      );
+      return;
+    }
+    const pasted = res.text.trim();
+    if (!pasted) {
+      onNotify('剪贴板为空', 'info');
+      return;
+    }
+    setText(pasted);
+    setError('');
+    if (/https?:\/\/|douyin\.com|iesdouyin\.com/i.test(pasted)) {
+      void handleParse(pasted);
+    } else {
+      onNotify('已粘贴剪贴板内容', 'success');
     }
   };
 
@@ -268,11 +271,21 @@ export function DouyinDownloaderTool({
         {/* Input Bar */}
         <div className="flex flex-col gap-2.5 rounded-2xl border border-slate-200/90 bg-white p-3 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:flex-row sm:items-stretch">
           <textarea
+            ref={inputRef}
             rows={2}
             value={text}
             onChange={(e) => {
               setText(e.target.value);
               if (error) setError('');
+            }}
+            onPaste={(e) => {
+              const pasted = e.clipboardData.getData('text').trim();
+              if (pasted && /https?:\/\/|douyin\.com|iesdouyin\.com/i.test(pasted)) {
+                e.preventDefault();
+                setText(pasted);
+                setError('');
+                void handleParse(pasted);
+              }
             }}
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -280,18 +293,29 @@ export function DouyinDownloaderTool({
               }
             }}
             spellCheck={false}
-            placeholder="粘贴抖音分享文案或链接，例如：https://v.douyin.com/...（Ctrl + Enter 解析）"
+            placeholder="粘贴抖音分享文案或链接，例如：https://v.douyin.com/...（粘贴自动解析）"
             className="code-scrollbar min-h-[52px] flex-1 resize-y rounded-xl bg-slate-50/70 px-3 py-2 text-sm leading-6 text-slate-800 outline-none transition placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-rose-500/25 dark:bg-slate-950/50 dark:text-slate-100 dark:placeholder:text-slate-600 dark:focus:bg-slate-950"
           />
-          <button
-            type="button"
-            disabled={loading || !text.trim()}
-            onClick={() => void handleParse()}
-            className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-500 to-pink-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-45"
-          >
-            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-            {loading ? '解析中...' : '解析链接'}
-          </button>
+          <div className="flex shrink-0 gap-2 sm:flex-col sm:justify-center">
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void handleQuickPaste()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-45 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-rose-500/50 dark:hover:bg-rose-500/10 dark:hover:text-rose-300 sm:flex-none"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              快速粘贴
+            </button>
+            <button
+              type="button"
+              disabled={loading || !text.trim()}
+              onClick={() => void handleParse()}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-rose-500 to-pink-600 px-5 py-2 text-xs font-semibold text-white shadow-sm transition hover:opacity-95 disabled:opacity-45 sm:flex-none sm:text-sm"
+            >
+              {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              {loading ? '解析中...' : '解析链接'}
+            </button>
+          </div>
         </div>
 
         {/* Error Notice */}

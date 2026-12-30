@@ -8,11 +8,19 @@ interface CurlExecutePayload {
   headers?: Record<string, string>;
   body?: string | null;
   timeoutMs?: number;
+  followRedirects?: boolean;
 }
 
 curlProxyRouter.post('/execute', async (req, res) => {
   const payload = (req.body || {}) as CurlExecutePayload;
-  const { url, method = 'GET', headers = {}, body, timeoutMs = 15000 } = payload;
+  const {
+    url,
+    method = 'GET',
+    headers = {},
+    body,
+    timeoutMs = 15000,
+    followRedirects = true,
+  } = payload;
 
   if (!url || !/^https?:\/\//i.test(url)) {
     res.status(400).json({
@@ -46,7 +54,7 @@ curlProxyRouter.post('/execute', async (req, res) => {
       headers: sanitizedHeaders,
       body: canHaveBody && body !== undefined && body !== null ? body : undefined,
       signal: controller.signal,
-      redirect: 'follow',
+      redirect: followRedirects ? 'follow' : 'manual',
     });
 
     const rawText = await response.text();
@@ -55,15 +63,23 @@ curlProxyRouter.post('/execute', async (req, res) => {
     response.headers.forEach((v, k) => {
       responseHeaders[k] = v;
     });
+    const setCookies: string[] =
+      typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie()
+        : responseHeaders['set-cookie']
+          ? [responseHeaders['set-cookie']]
+          : [];
 
     res.json({
       ok: true,
+      finalUrl: response.url || url,
       status: response.status,
       statusText: response.statusText,
       elapsedMs,
       contentType: response.headers.get('content-type') || 'text/plain',
       sizeBytes: Buffer.byteLength(rawText, 'utf8'),
       headers: responseHeaders,
+      setCookies,
       body: rawText.slice(0, 500_000),
       truncated: rawText.length > 500_000,
     });
